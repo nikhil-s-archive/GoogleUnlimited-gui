@@ -16,3 +16,7 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# Tink (via androidx.security:security-crypto) references compile-time ErrorProne annotations
+-dontwarn com.google.errorprone.annotations.**
+
