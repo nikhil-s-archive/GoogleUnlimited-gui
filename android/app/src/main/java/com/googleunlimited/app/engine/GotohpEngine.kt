@@ -41,14 +41,46 @@ class GotohpEngine(
     }
 
     /**
+     * Builds a ProcessBuilder with Android-safe environment variables required by Go binaries
+     * (`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `TMPDIR`, and `SSL_CERT_DIR`).
+     * Without these, `os.UserConfigDir()` fails with "neither $XDG_CONFIG_HOME nor $HOME are defined"
+     * and Go TLS cannot find Android's system CA certificates.
+     */
+    private fun createProcessBuilder(args: List<String>): ProcessBuilder {
+        val homeDir = context.filesDir
+        val configDir = File(homeDir, ".config").apply { mkdirs() }
+        val dataDir = File(homeDir, ".local/share").apply { mkdirs() }
+        val cacheDir = context.cacheDir.apply { mkdirs() }
+
+        val certDir = listOf(
+            File("/apex/com.android.conscrypt/cacerts"),
+            File("/system/etc/security/cacerts")
+        ).firstOrNull { it.isDirectory && !it.list().isNullOrEmpty() }
+
+        return ProcessBuilder(args)
+            .directory(homeDir)
+            .redirectErrorStream(true)
+            .apply {
+                val env = environment()
+                env["HOME"] = homeDir.absolutePath
+                env["XDG_CONFIG_HOME"] = configDir.absolutePath
+                env["XDG_DATA_HOME"] = dataDir.absolutePath
+                env["XDG_CACHE_HOME"] = cacheDir.absolutePath
+                env["TMPDIR"] = cacheDir.absolutePath
+                env["TMP"] = cacheDir.absolutePath
+                env["TEMP"] = cacheDir.absolutePath
+                if (certDir != null) {
+                    env["SSL_CERT_DIR"] = certDir.absolutePath
+                }
+            }
+    }
+
+    /**
      * Runs a short-lived `libgotohp.so` CLI command safely with closed stdin,
      * background stdout/stderr draining, and a strict timeout so it can never hang.
      */
     private fun runShortCommand(args: List<String>, timeoutSecs: Long = 12L): Pair<Int, String> {
-        val proc = ProcessBuilder(args)
-            .directory(context.filesDir)
-            .redirectErrorStream(true)
-            .start()
+        val proc = createProcessBuilder(args).start()
         // Close stdin immediately so CLI never blocks waiting for user input.
         runCatching { proc.outputStream.close() }
 
@@ -106,7 +138,8 @@ class GotohpEngine(
                 error("gotohp creds add failed ($exit): ${output.ifBlank { "unknown error" }}")
             }
             val parsedEmail = extractEmail(output)
-                ?: fallbackEmail.trim().ifBlank { "google-account" }
+                ?: fallbackEmail.trim().takeIf { it.contains('@') }
+                ?: "google-account"
             if (parsedEmail != fallbackEmail.trim() && fallbackEmail.isNotBlank()) {
                 credentialStore.removeAccount(fallbackEmail.trim())
             }
@@ -126,6 +159,9 @@ class GotohpEngine(
 
     fun syncStoredTokensIfNeeded() {
         val bin = findBinary() ?: return
+        if (credentialStore.gotohpConfigFile.isFile && credentialStore.gotohpConfigFile.length() > 0L) {
+            return
+        }
         val accounts = credentialStore.listAccounts()
         for (acc in accounts) {
             val token = credentialStore.getTokenForAccount(acc.email) ?: continue
@@ -221,10 +257,9 @@ class GotohpEngine(
 
         val cmd = listOf(bin.absolutePath) + args
         val process = runCatching {
-            ProcessBuilder(cmd)
-                .directory(context.filesDir)
-                .redirectErrorStream(true)
-                .start()
+            createProcessBuilder(cmd).start().also { p ->
+                runCatching { p.outputStream.close() }
+            }
         }.getOrElse { e ->
             return UploadOutcome(
                 success = false,
@@ -331,7 +366,7 @@ class GotohpEngine(
                 args += "--album"
                 args += it
             }
-            opts.account?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            opts.account?.trim()?.takeIf { it.isNotEmpty() && it.contains('@') }?.let {
                 args += "--account"
                 args += it
             }
