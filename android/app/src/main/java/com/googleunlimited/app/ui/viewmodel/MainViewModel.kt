@@ -419,31 +419,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connectWithOAuthToken(token: String, emailHint: String = "", onSuccess: () -> Unit = {}) {
+        val cleanToken = token.trim()
+        if (cleanToken.isEmpty()) {
+            _state.update { it.copy(accountMessage = false to "OAuth token cannot be empty") }
+            showToast("OAuth token cannot be empty", isError = true)
+            return
+        }
+
+        // Fast path: save locally into EncryptedSharedPreferences immediately (<10ms)
+        // and navigate away from the login screen right away with zero blocking.
+        val tempEmail = emailHint.trim().ifBlank { "google-account" }
+        val localAcc = engine.saveAccountLocally(cleanToken, tempEmail)
+        val localAccounts = credStore.listAccounts()
+        val updatedSettings = _state.value.settings.copy(activeAccount = localAcc.email).also(settingsRepo::save)
+        _state.update {
+            it.copy(
+                accounts = localAccounts,
+                settings = updatedSettings,
+                accountMessage = true to "Signed in! Syncing account in background..."
+            )
+        }
+        showToast("Signed in!")
+        onSuccess()
+
+        // Background registration with libgotohp.so (strict 12s timeout, never blocks UI).
         viewModelScope.launch(Dispatchers.IO) {
-            val result = engine.addAccountWithToken(token, emailHint)
+            val result = engine.registerTokenWithEngine(cleanToken, tempEmail)
+            val refreshedList = credStore.listAccounts()
+            val finalActive = refreshedList.firstOrNull { it.active }?.email.orEmpty()
+            val finalSettings = if (finalActive.isNotBlank() && finalActive != _state.value.settings.activeAccount) {
+                _state.value.settings.copy(activeAccount = finalActive).also(settingsRepo::save)
+            } else {
+                _state.value.settings
+            }
             withContext(Dispatchers.Main) {
                 result.onSuccess { msg ->
-                    val list = engine.listAccounts()
-                    val activeEmail = list.firstOrNull { it.active }?.email.orEmpty()
-                    val updatedSettings = if (activeEmail.isNotBlank()) {
-                        _state.value.settings.copy(activeAccount = activeEmail).also(settingsRepo::save)
-                    } else {
-                        _state.value.settings
-                    }
                     _state.update {
                         it.copy(
-                            accounts = list,
-                            settings = updatedSettings,
+                            accounts = refreshedList,
+                            settings = finalSettings,
                             accountMessage = true to msg
                         )
                     }
-                    showToast("Google account connected!")
-                    onSuccess()
                 }.onFailure { err ->
                     _state.update {
-                        it.copy(accountMessage = false to (err.message ?: "Login failed"))
+                        it.copy(
+                            accounts = refreshedList,
+                            accountMessage = false to (err.message ?: "Saved token locally; engine sync pending")
+                        )
                     }
-                    showToast(err.message ?: "Login failed", isError = true)
                 }
             }
         }

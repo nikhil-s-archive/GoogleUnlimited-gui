@@ -7,6 +7,7 @@ import com.googleunlimited.app.model.UploadOptions
 import com.googleunlimited.app.model.UploadOutcome
 import kotlinx.coroutines.delay
 import java.io.File
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -39,41 +40,88 @@ class GotohpEngine(
         }
     }
 
-    fun addAccountWithToken(oauthToken: String, fallbackEmail: String = ""): Result<String> {
+    /**
+     * Runs a short-lived `libgotohp.so` CLI command safely with closed stdin,
+     * background stdout/stderr draining, and a strict timeout so it can never hang.
+     */
+    private fun runShortCommand(args: List<String>, timeoutSecs: Long = 12L): Pair<Int, String> {
+        val proc = ProcessBuilder(args)
+            .directory(context.filesDir)
+            .redirectErrorStream(true)
+            .start()
+        // Close stdin immediately so CLI never blocks waiting for user input.
+        runCatching { proc.outputStream.close() }
+
+        val buffer = StringBuilder()
+        val reader = Thread {
+            runCatching {
+                proc.inputStream.bufferedReader().forEachLine { line ->
+                    synchronized(buffer) { buffer.appendLine(line) }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val finished = proc.waitFor(timeoutSecs, TimeUnit.SECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            runCatching { reader.join(500L) }
+            return -1 to "Timed out after ${timeoutSecs}s"
+        }
+        runCatching { reader.join(1000L) }
+        val output = synchronized(buffer) { buffer.toString().trim() }
+        return proc.exitValue() to output
+    }
+
+    /**
+     * Saves the account locally into EncryptedSharedPreferences immediately (fast path, <10ms)
+     * so setup transitions instantaneously without waiting for subprocess/network calls.
+     */
+    fun saveAccountLocally(oauthToken: String, fallbackEmail: String = ""): AccountInfo {
+        val clean = oauthToken.trim()
+        val email = fallbackEmail.trim().ifBlank { "google-account" }
+        return credentialStore.saveAccount(email, clean, source = "in-app-webview")
+    }
+
+    /**
+     * Registers the captured token with `libgotohp.so` in the background (with strict timeout).
+     * Never blocks the login UI transition.
+     */
+    fun registerTokenWithEngine(oauthToken: String, fallbackEmail: String = ""): Result<String> {
         val clean = oauthToken.trim()
         if (clean.isEmpty()) {
             return Result.failure(IllegalArgumentException("OAuth token cannot be empty"))
         }
 
         val bin = findBinary()
-        if (bin == null) {
-            // Save token securely in Android Keystore so the user can complete setup right away.
-            // Once libgotohp.so is bundled, the stored token will be registered automatically.
-            val email = fallbackEmail.trim().ifBlank { "google-account-${System.currentTimeMillis() % 10000}" }
-            credentialStore.saveAccount(email, clean, source = "in-app-webview")
-            return Result.success("Signed in! Token stored securely (bundle libgotohp.so to enable uploads).")
-        }
+            ?: return Result.success("Signed in! Token saved securely (bundle libgotohp.so to enable uploads).")
 
         return runCatching {
-            val args = mutableListOf(
+            val args = listOf(
                 bin.absolutePath,
                 "--config", credentialStore.gotohpConfigFile.absolutePath,
                 "creds", "add", clean
             )
-            val proc = ProcessBuilder(args)
-                .directory(context.filesDir)
-                .redirectErrorStream(true)
-                .start()
-            val output = proc.inputStream.bufferedReader().readText().trim()
-            val exit = proc.waitFor()
+            val (exit, output) = runShortCommand(args, timeoutSecs = 12L)
             if (exit != 0) {
                 error("gotohp creds add failed ($exit): ${output.ifBlank { "unknown error" }}")
             }
             val parsedEmail = extractEmail(output)
-                ?: fallbackEmail.trim().ifBlank { "account@google.local" }
+                ?: fallbackEmail.trim().ifBlank { "google-account" }
+            if (parsedEmail != fallbackEmail.trim() && fallbackEmail.isNotBlank()) {
+                credentialStore.removeAccount(fallbackEmail.trim())
+            }
             credentialStore.saveAccount(parsedEmail, clean, source = "gotohp")
             output.ifBlank { "Account $parsedEmail connected." }
         }
+    }
+
+    fun addAccountWithToken(oauthToken: String, fallbackEmail: String = ""): Result<String> {
+        val clean = oauthToken.trim()
+        if (clean.isEmpty()) {
+            return Result.failure(IllegalArgumentException("OAuth token cannot be empty"))
+        }
+        saveAccountLocally(clean, fallbackEmail)
+        return registerTokenWithEngine(clean, fallbackEmail)
     }
 
     fun syncStoredTokensIfNeeded() {
@@ -82,15 +130,14 @@ class GotohpEngine(
         for (acc in accounts) {
             val token = credentialStore.getTokenForAccount(acc.email) ?: continue
             runCatching {
-                val proc = ProcessBuilder(
-                    bin.absolutePath,
-                    "--config", credentialStore.gotohpConfigFile.absolutePath,
-                    "creds", "add", token
+                runShortCommand(
+                    listOf(
+                        bin.absolutePath,
+                        "--config", credentialStore.gotohpConfigFile.absolutePath,
+                        "creds", "add", token
+                    ),
+                    timeoutSecs = 10L
                 )
-                    .directory(context.filesDir)
-                    .redirectErrorStream(true)
-                    .start()
-                proc.waitFor()
             }
         }
     }
@@ -99,17 +146,15 @@ class GotohpEngine(
         val bin = findBinary()
         if (bin != null && credentialStore.gotohpConfigFile.isFile) {
             val remote = runCatching {
-                val proc = ProcessBuilder(
-                    bin.absolutePath,
-                    "--config", credentialStore.gotohpConfigFile.absolutePath,
-                    "creds", "list"
+                val (exit, text) = runShortCommand(
+                    listOf(
+                        bin.absolutePath,
+                        "--config", credentialStore.gotohpConfigFile.absolutePath,
+                        "creds", "list"
+                    ),
+                    timeoutSecs = 6L
                 )
-                    .directory(context.filesDir)
-                    .redirectErrorStream(true)
-                    .start()
-                val text = proc.inputStream.bufferedReader().readText()
-                proc.waitFor()
-                parseCredsList(text)
+                if (exit == 0) parseCredsList(text) else emptyList()
             }.getOrDefault(emptyList())
             if (remote.isNotEmpty()) return remote
         }
@@ -119,16 +164,14 @@ class GotohpEngine(
     fun setActiveAccount(email: String): Result<Unit> = runCatching {
         val bin = findBinary()
         if (bin != null && credentialStore.gotohpConfigFile.isFile) {
-            val proc = ProcessBuilder(
-                bin.absolutePath,
-                "--config", credentialStore.gotohpConfigFile.absolutePath,
-                "creds", "set", email
+            val (exit, out) = runShortCommand(
+                listOf(
+                    bin.absolutePath,
+                    "--config", credentialStore.gotohpConfigFile.absolutePath,
+                    "creds", "set", email
+                ),
+                timeoutSecs = 6L
             )
-                .directory(context.filesDir)
-                .redirectErrorStream(true)
-                .start()
-            val out = proc.inputStream.bufferedReader().readText().trim()
-            val exit = proc.waitFor()
             if (exit != 0) error(out.ifBlank { "Failed to switch active account" })
         }
         credentialStore.setActiveAccount(email)
@@ -137,15 +180,14 @@ class GotohpEngine(
     fun removeAccount(email: String): Result<Unit> = runCatching {
         val bin = findBinary()
         if (bin != null && credentialStore.gotohpConfigFile.isFile) {
-            val proc = ProcessBuilder(
-                bin.absolutePath,
-                "--config", credentialStore.gotohpConfigFile.absolutePath,
-                "creds", "remove", email
+            runShortCommand(
+                listOf(
+                    bin.absolutePath,
+                    "--config", credentialStore.gotohpConfigFile.absolutePath,
+                    "creds", "remove", email
+                ),
+                timeoutSecs = 6L
             )
-                .directory(context.filesDir)
-                .redirectErrorStream(true)
-                .start()
-            proc.waitFor()
         }
         credentialStore.removeAccount(email)
     }

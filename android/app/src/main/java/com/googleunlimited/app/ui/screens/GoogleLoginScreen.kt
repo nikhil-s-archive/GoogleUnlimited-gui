@@ -72,6 +72,7 @@ import com.googleunlimited.app.ui.theme.TextNavActive
 import com.googleunlimited.app.ui.theme.TextPrimary
 import com.googleunlimited.app.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val EMBEDDED_SETUP_URL = "https://accounts.google.com/embedded/setup/v2/android"
 
@@ -95,14 +96,13 @@ fun GoogleLoginScreen(
     var emailHint by remember { mutableStateOf("") }
     var showManualSheet by remember { mutableStateOf(false) }
     var manualTokenInput by remember { mutableStateOf("") }
+    val captureHandled = remember { AtomicBoolean(false) }
 
     fun extractOAuthCookie(url: String?): String? {
         val cm = CookieManager.getInstance()
         val sources = listOfNotNull(
             url,
-            "https://accounts.google.com",
-            "https://accounts.google.com/embedded/setup/v2/android",
-            "https://accounts.google.com/EmbeddedSetup"
+            "https://accounts.google.com"
         )
         for (src in sources) {
             val raw = runCatching { cm.getCookie(src) }.getOrNull().orEmpty()
@@ -118,34 +118,32 @@ fun GoogleLoginScreen(
     }
 
     fun tryCaptureFromCookies(url: String? = null) {
-        if (capturedToken != null) return
+        if (captureHandled.get()) return
         val token = extractOAuthCookie(url) ?: return
+        if (!captureHandled.compareAndSet(false, true)) return
         capturedToken = token
-        // Clear cookies immediately after capture so the embedded browser holds no stale session.
-        runCatching {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-        }
+        // Stop WebView immediately so Google's post-consent spinner stops consuming CPU/network.
+        runCatching { webViewRef?.stopLoading() }
+        // Transition immediately — cookie cleanup happens asynchronously in onDispose.
         onTokenCaptured(token, emailHint)
     }
 
-    // Also poll cookies periodically while the user is signing in (handles Google's spinner after "I agree").
+    // Poll cookies quickly (every 250ms) so capture feels instantaneous after tapping "I agree".
     LaunchedEffect(capturedToken) {
         while (capturedToken == null) {
-            delay(800L)
             tryCaptureFromCookies(currentUrl)
+            delay(250L)
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
+            val wv = webViewRef
+            webViewRef = null
             runCatching {
-                webViewRef?.stopLoading()
-                webViewRef?.clearCache(true)
-                webViewRef?.clearHistory()
-                webViewRef?.destroy()
+                wv?.stopLoading()
+                wv?.destroy()
                 CookieManager.getInstance().removeAllCookies(null)
-                CookieManager.getInstance().flush()
             }
         }
     }
@@ -368,9 +366,10 @@ fun GoogleLoginScreen(
                     Button(
                         onClick = {
                             val tok = manualTokenInput.trim()
-                            if (tok.isNotEmpty()) {
+                            if (tok.isNotEmpty() && captureHandled.compareAndSet(false, true)) {
                                 capturedToken = tok
                                 showManualSheet = false
+                                runCatching { webViewRef?.stopLoading() }
                                 onTokenCaptured(tok, emailHint.trim())
                             }
                         },
