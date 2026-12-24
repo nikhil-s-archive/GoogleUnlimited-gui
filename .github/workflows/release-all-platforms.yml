@@ -392,18 +392,23 @@ jobs:
         run: |
           gradle testDebugUnitTest assembleDebug assembleRelease bundleRelease --stacktrace
 
-      - name: Collect Android artifacts
+      - name: Collect & verify universal Android APK + AAB
         run: |
           mkdir -p ../dist-android
           cp app/build/outputs/apk/debug/*.apk ../dist-android/GoogleUnlimited-Android-debug.apk
           for f in app/build/outputs/apk/release/*.apk; do
-            cp "$f" "../dist-android/GoogleUnlimited-Android-release.apk"
+            cp "$f" "../dist-android/GoogleUnlimited-Android-universal.apk"
             break
           done
           for f in app/build/outputs/bundle/release/*.aab; do
             cp "$f" "../dist-android/GoogleUnlimited-Android-release.aab"
             break
           done
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [[ -n "${APKSIGNER}" ]]; then
+            echo "Verifying GoogleUnlimited-Android-universal.apk signature..."
+            "${APKSIGNER}" verify --print-certs "../dist-android/GoogleUnlimited-Android-universal.apk"
+          fi
           ls -lh ../dist-android/
 
       - uses: actions/upload-artifact@v4

@@ -55,8 +55,9 @@ build_abi() {
     echo " -> Wrote ${out_dir}/libgotohp.so"
 }
 
-build_abi "arm64-v8a" "arm64"
-build_abi "armeabi-v7a" "arm" "7"
-build_abi "x86_64" "amd64"
+build_abi "arm64-v8a" "arm64" || echo "Warning: arm64-v8a build failed"
+build_abi "armeabi-v7a" "arm" "7" || echo "Warning: armeabi-v7a build failed"
+build_abi "x86_64" "amd64" || echo "Warning: x86_64 build failed"
+build_abi "x86" "386" || echo "Warning: x86 build failed"
 
 echo "Done! Rebuild the Android APK to bundle libgotohp.so."

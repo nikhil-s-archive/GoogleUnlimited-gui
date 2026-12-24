@@ -40,8 +40,8 @@ You can also pass an existing local checkout of `xob0t/gotohp`:
 
 ### Option 1: GitHub Actions (No local Android SDK required)
 Push changes or a `v*` tag to GitHub (or run **Build & Publish All Platforms** manually from the Actions tab) to compile:
+- `GoogleUnlimited-Android-universal.apk` (single signed universal APK for Android 7.0+ — `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`; uses `ANDROID_KEYSTORE_*` secrets when set, otherwise falls back to debug keystore so it is always directly installable)
 - `GoogleUnlimited-Android-debug.apk`
-- `GoogleUnlimited-Android-release.apk` (signed if `ANDROID_KEYSTORE_*` secrets are set)
 - `GoogleUnlimited-Android-release.aab` (Google Play App Bundle)
 
 ### Option 2: Local Android Studio / Gradle
