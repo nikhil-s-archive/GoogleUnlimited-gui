@@ -184,11 +184,19 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
             } else {
                 SetupOnboardingScreen(
                     activeAccount = state.activeAccount,
+                    backupAllMedia = state.settings.backupAllMedia,
+                    wifiOnly = state.settings.wifiOnly,
                     selectedFolders = state.settings.selectedFolders,
                     deviceBuckets = state.deviceBuckets,
                     hasMediaPermission = state.hasMediaPermission,
                     onRequestMediaPermission = { permLauncher.launch(mediaPermissions) },
                     onOpenInAppLogin = { setupLoginOpen = true },
+                    onToggleBackupAllMedia = { enabled ->
+                        viewModel.updateSettings(state.settings.copy(backupAllMedia = enabled))
+                    },
+                    onToggleWifiOnly = { wifi ->
+                        viewModel.updateSettings(state.settings.copy(wifiOnly = wifi))
+                    },
                     onToggleBucket = { bucket ->
                         val exists = state.settings.selectedFolders.any { it.path == bucket.path }
                         if (exists) viewModel.removeFolder(bucket.path) else viewModel.addFolderFromBucket(bucket)
@@ -286,7 +294,7 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                     allItems = detailItems,
                     gridColumns = state.gridColumns,
                     activeUpload = state.activeUpload,
-                    hasSelectedFolders = state.settings.selectedFolders.isNotEmpty(),
+                    hasSelectedFolders = state.settings.hasBackupSource(),
                     isScanning = state.isScanningLocal,
                     onGridColumnsChange = viewModel::setGridColumns,
                     onItemClick = { idx -> overlay = OverlayRoute.Lightbox(detailItems, idx) },
@@ -426,7 +434,7 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                         allItems = state.galleryItems,
                         gridColumns = state.gridColumns,
                         activeUpload = state.activeUpload,
-                        hasSelectedFolders = state.settings.selectedFolders.isNotEmpty(),
+                        hasSelectedFolders = state.settings.hasBackupSource(),
                         isScanning = state.isScanningLocal,
                         onGridColumnsChange = viewModel::setGridColumns,
                         onItemClick = { idx -> overlay = OverlayRoute.Lightbox(state.galleryItems, idx) },
@@ -458,7 +466,11 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                 MainTab.UPDATES -> {
                     UpdatesScreen(
                         stats = state.stats,
-                        enabledFolderCount = state.settings.enabledFolders().size,
+                        enabledFolderCount = if (state.settings.backupAllMedia) {
+                            state.deviceBuckets.size.coerceAtLeast(1)
+                        } else {
+                            state.settings.enabledFolders().size
+                        },
                         statusText = state.backupStatusText,
                         session = state.sessionCounts,
                         activeUpload = state.activeUpload,

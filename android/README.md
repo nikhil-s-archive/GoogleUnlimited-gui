@@ -15,7 +15,8 @@ Native **Kotlin + Jetpack Compose (Material 3 Dark Mode)** companion app for Goo
   - **Updates** tab: Live active backup progress banner, stats cards, `Scan & sync`, `Force re-scan`, `Retry pending`, pending retry queue, and filterable activity logs (`All`, `OK`, `Info`, `Warn`, `Error`).
   - **Top bar**: Brand header, expandable pill search bar, `+` add folder, cloud sync toggle (green indicator dot when active), and account avatar bottom sheet.
 - **Privacy & Original Quality Guarantees**:
-  - Never auto-selects folders — only folders you explicitly pick (via MediaStore bucket picker or Storage Access Framework) are scanned and backed up.
+  - **Auto-backup all photos & videos in background** (enabled by default on Android): watches MediaStore Images & Videos with a self-re-arming WorkManager `ContentUri` trigger (backs up new captures shortly after they're saved, even when the app is closed), runs periodic safety sweeps, skips Android 10+ `IS_PENDING` half-written files, and re-arms automatically on device boot / app update via `BootCompletedReceiver`.
+  - Can be switched anytime to **Selected folders only** (MediaStore bucket picker or Storage Access Framework).
   - Locked to **Original Quality** (`--saver` and `--use-quota` are permanently blocked both by construction and at runtime).
   - Uses the **exact 41 supported media extensions** and the **exact `gphotos.db` SQLite schema** (`uploads`, `retry_queue`, `logs`) as the desktop Rust app and shell scripts.
   - Background backup powered by **WorkManager** with foreground progress notifications, Wi-Fi-only / charging-only constraints, SHA-256 deduplication, and a 3-attempt retry queue.

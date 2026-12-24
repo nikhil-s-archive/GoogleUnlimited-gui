@@ -4,12 +4,15 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import com.googleunlimited.app.data.SettingsRepository
+import com.googleunlimited.app.engine.BackupWorker
 
 class GoogleUnlimitedApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        BackupWorker.ensureBackgroundBackupScheduled(this, SettingsRepository(this).load())
     }
 
     private fun createNotificationChannels() {

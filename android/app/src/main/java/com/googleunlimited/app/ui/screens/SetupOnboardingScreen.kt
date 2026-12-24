@@ -30,6 +30,8 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -66,18 +68,22 @@ import com.googleunlimited.app.ui.theme.TextSecondary
 
 /**
  * First-run setup flow matching Google Photos onboarding:
- *   Step 0: Welcome (Original Quality • Selected Folders Only)
+ *   Step 0: Welcome (Original Quality • Background Auto-Backup)
  *   Step 1: In-app Google Account login (WebView auto-captures oauth_token)
- *   Step 2: Explicitly select device folders to back up (NEVER auto-selected)
+ *   Step 2: Choose "Auto-backup ALL photos & videos" (default ON) or select specific folders
  */
 @Composable
 fun SetupOnboardingScreen(
     activeAccount: AccountInfo?,
+    backupAllMedia: Boolean,
+    wifiOnly: Boolean,
     selectedFolders: List<SelectedFolder>,
     deviceBuckets: List<DeviceBucket>,
     hasMediaPermission: Boolean,
     onRequestMediaPermission: () -> Unit,
     onOpenInAppLogin: () -> Unit,
+    onToggleBackupAllMedia: (Boolean) -> Unit,
+    onToggleWifiOnly: (Boolean) -> Unit,
     onToggleBucket: (DeviceBucket) -> Unit,
     onPickSafFolder: () -> Unit,
     onFinishSetup: () -> Unit
@@ -269,14 +275,14 @@ fun SetupOnboardingScreen(
             else -> {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Choose folders to back up",
+                        text = "Automatic background backup",
                         color = TextPrimary,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Nothing is selected by default. Only folders you check below will be scanned and backed up in Original Quality.",
+                        text = "Back up every photo and video automatically in the background in Original Quality — even when the app is closed.",
                         color = TextSecondary,
                         fontSize = 13.5.sp,
                         lineHeight = 19.sp
@@ -295,70 +301,132 @@ fun SetupOnboardingScreen(
                         Spacer(Modifier.height(10.dp))
                     }
 
-                    OutlinedButton(
-                        onClick = onPickSafFolder,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderOutline),
-                        shape = RoundedCornerShape(22.dp),
-                        modifier = Modifier.fillMaxWidth()
+                    // Primary toggle: Auto-backup ALL photos & videos (default ON)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (backupAllMedia) BgNavActive else BgCard)
+                            .border(
+                                1.dp,
+                                if (backupAllMedia) AccentBlue else BorderSubtle,
+                                RoundedCornerShape(14.dp)
+                            )
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Folder,
-                            contentDescription = null,
-                            tint = AccentBlue,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Back up all photos & videos",
+                                color = TextPrimary,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Auto-detects new Camera, Screenshots & Downloads media",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
                         Spacer(Modifier.width(8.dp))
-                        Text("Browse custom folder...", color = AccentBlue)
+                        Switch(
+                            checked = backupAllMedia,
+                            onCheckedChange = onToggleBackupAllMedia,
+                            colors = SwitchDefaults.colors(checkedTrackColor = AccentGreen)
+                        )
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(8.dp))
 
-                    val selectedPaths = selectedFolders.map { it.path }.toSet()
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BgCard)
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        items(deviceBuckets, key = { it.path }) { bucket ->
-                            val isSelected = bucket.path in selectedPaths
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (isSelected) BgNavActive else BgCard)
-                                    .border(
-                                        1.dp,
-                                        if (isSelected) AccentBlue else BorderSubtle,
-                                        RoundedCornerShape(14.dp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Wi-Fi only", color = TextPrimary, fontSize = 14.sp)
+                            Text("Avoid using mobile data for background uploads", color = TextMuted, fontSize = 11.5.sp)
+                        }
+                        Switch(
+                            checked = wifiOnly,
+                            onCheckedChange = onToggleWifiOnly,
+                            colors = SwitchDefaults.colors(checkedTrackColor = AccentGreen)
+                        )
+                    }
+
+                    if (!backupAllMedia) {
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = onPickSafFolder,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, BorderOutline),
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Folder,
+                                contentDescription = null,
+                                tint = AccentBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Browse custom folder...", color = AccentBlue)
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+
+                        val selectedPaths = selectedFolders.map { it.path }.toSet()
+                        LazyColumn(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(deviceBuckets, key = { it.path }) { bucket ->
+                                val isSelected = bucket.path in selectedPaths
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (isSelected) BgNavActive else BgCard)
+                                        .border(
+                                            1.dp,
+                                            if (isSelected) AccentBlue else BorderSubtle,
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .clickable { onToggleBucket(bucket) }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = isSelected,
+                                        onCheckedChange = { onToggleBucket(bucket) },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = AccentBlue,
+                                            checkmarkColor = BgChrome,
+                                            uncheckedColor = TextMuted
+                                        )
                                     )
-                                    .clickable { onToggleBucket(bucket) }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(
-                                    checked = isSelected,
-                                    onCheckedChange = { onToggleBucket(bucket) },
-                                    colors = CheckboxDefaults.colors(
-                                        checkedColor = AccentBlue,
-                                        checkmarkColor = BgChrome,
-                                        uncheckedColor = TextMuted
-                                    )
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = bucket.displayName,
-                                        color = TextPrimary,
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Text(
-                                        text = "${bucket.count} items • ${MediaConstants.formatBytes(bucket.totalBytes)}",
-                                        color = TextSecondary,
-                                        fontSize = 12.sp
-                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = bucket.displayName,
+                                            color = TextPrimary,
+                                            fontSize = 14.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = "${bucket.count} items • ${MediaConstants.formatBytes(bucket.totalBytes)}",
+                                            color = TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
                                 }
                             }
                         }
+                    } else {
+                        Spacer(Modifier.weight(1f))
                     }
                 }
 
@@ -384,7 +452,11 @@ fun SetupOnboardingScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (selectedFolders.isEmpty()) "Finish" else "Start (${selectedFolders.size})",
+                            text = when {
+                                backupAllMedia -> "Enable auto-backup"
+                                selectedFolders.isEmpty() -> "Finish"
+                                else -> "Start (${selectedFolders.size})"
+                            },
                             color = Color.White,
                             fontWeight = FontWeight.SemiBold
                         )

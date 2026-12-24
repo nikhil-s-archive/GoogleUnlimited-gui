@@ -136,6 +136,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onPermissionStatusChanged(granted: Boolean) {
         _state.update { it.copy(hasMediaPermission = granted) }
         if (granted) {
+            BackupWorker.ensureBackgroundBackupScheduled(getApplication(), _state.value.settings)
             scanLocalMedia()
             discoverBuckets()
         }
@@ -187,7 +188,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun scanLocalMedia() {
         if (_state.value.isScanningLocal) return
         val settings = _state.value.settings
-        if (settings.selectedFolders.isEmpty()) {
+        if (!settings.hasBackupSource()) {
             _state.update { prev ->
                 val items = GalleryBuilder.buildItems(prev.uploads, emptyList(), prev.activeFilter, prev.searchQuery)
                 prev.copy(
@@ -201,14 +202,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _state.update { it.copy(isScanningLocal = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            val local = scanner.scanSelectedFolders(
-                folders = settings.selectedFolders,
-                minFileSizeBytes = settings.minFileSizeBytes,
-                excludePattern = settings.excludePattern
-            )
-            val statsMap = settings.selectedFolders.associate { folder ->
-                val folderItems = local.filter { it.folderPath == folder.path }
-                folder.path to FolderStats(
+            val local = if (settings.backupAllMedia) {
+                scanner.scanAllDeviceMedia(
+                    minFileSizeBytes = settings.minFileSizeBytes,
+                    excludePattern = settings.excludePattern
+                )
+            } else {
+                scanner.scanSelectedFolders(
+                    folders = settings.selectedFolders,
+                    minFileSizeBytes = settings.minFileSizeBytes,
+                    excludePattern = settings.excludePattern
+                )
+            }
+            val statsMap = local.groupBy { it.folderPath }.mapValues { (_, folderItems) ->
+                FolderStats(
                     count = folderItems.size,
                     totalBytes = folderItems.fold(0L) { acc, item -> acc + item.fileSize }
                 )
@@ -351,23 +358,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateSettings(newSettings: AppSettings) {
         settingsRepo.save(newSettings)
         _state.update { it.copy(settings = newSettings) }
-        if (newSettings.autoStartWatch && newSettings.enabledFolders().isNotEmpty()) {
-            BackupWorker.schedulePeriodic(
-                getApplication(),
-                newSettings.sweepIntervalMins,
-                newSettings.wifiOnly,
-                newSettings.chargingOnly
-            )
-        } else {
-            BackupWorker.schedulePeriodic(getApplication(), 0, newSettings.wifiOnly, newSettings.chargingOnly)
-        }
+        BackupWorker.ensureBackgroundBackupScheduled(getApplication(), newSettings)
         scanLocalMedia()
     }
 
     fun completeSetup() {
         val updated = _state.value.settings.copy(setupCompleted = true)
         updateSettings(updated)
-        if (updated.autoStartWatch && updated.enabledFolders().isNotEmpty()) {
+        if (updated.autoStartWatch && updated.hasBackupSource()) {
             startBackupNow(force = false)
         }
     }
@@ -383,8 +381,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startBackupNow(force: Boolean = false, retriesOnly: Boolean = false) {
         val s = _state.value.settings
-        if (s.enabledFolders().isEmpty()) {
-            showToast("Select at least one folder first", isError = true)
+        if (!s.hasBackupSource()) {
+            showToast("Enable All Media or select at least one folder first", isError = true)
             return
         }
         BackupWorker.enqueueNow(
@@ -398,6 +396,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             when {
                 retriesOnly -> "Retrying pending uploads (Original Quality)"
                 force -> "Force re-scan queued (Original Quality)"
+                s.backupAllMedia -> "Backing up all photos & videos (Original Quality)"
                 else -> "Backup started (Original Quality)"
             }
         )

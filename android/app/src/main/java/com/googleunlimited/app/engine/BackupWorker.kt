@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.work.Constraints
@@ -25,6 +26,7 @@ import com.googleunlimited.app.data.MediaConstants
 import com.googleunlimited.app.data.MediaScanner
 import com.googleunlimited.app.data.SettingsRepository
 import com.googleunlimited.app.model.ActiveUploadInfo
+import com.googleunlimited.app.model.AppSettings
 import com.googleunlimited.app.model.SessionCounts
 import com.googleunlimited.app.model.UploadOptions
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -60,9 +62,10 @@ object BackupRuntimeState {
 }
 
 /**
- * WorkManager worker that scans ONLY enabled user-selected folders, deduplicates via
- * SHA-256 against `gphotos.db`, uploads in Original Quality via `GotohpEngine`, and
- * manages the 3-attempt persistent retry queue.
+ * WorkManager worker that automatically backs up ALL device photos & videos in the background
+ * (when `backupAllMedia` is enabled — the default on Android) OR ONLY enabled user-selected
+ * folders (folder-scoped mode), deduplicating via SHA-256 against `gphotos.db`, uploading in
+ * Original Quality via `GotohpEngine`, and re-arming the real-time MediaStore ContentUri trigger.
  */
 class BackupWorker(
     appContext: Context,
@@ -80,9 +83,10 @@ class BackupWorker(
         val enabledFolders = settings.enabledFolders()
         val force = inputData.getBoolean(KEY_FORCE, false)
         val retriesOnly = inputData.getBoolean(KEY_RETRIES_ONLY, false)
+        val fromContentTrigger = inputData.getBoolean(KEY_FROM_CONTENT_TRIGGER, false)
 
-        if (enabledFolders.isEmpty()) {
-            BackupRuntimeState.setStatus("Idle — no folders selected")
+        if (!settings.hasBackupSource()) {
+            BackupRuntimeState.setStatus("Idle — enable All Media or select folders")
             return Result.success()
         }
 
@@ -90,6 +94,9 @@ class BackupWorker(
             val msg = "gotohp engine (libgotohp.so) is not bundled yet. Run android/scripts/build_gotohp_android.sh."
             db.writeLog("WARN", msg)
             BackupRuntimeState.setStatus("Engine binary missing")
+            if (settings.autoStartWatch && settings.realtimeContentTrigger) {
+                scheduleContentUriObserver(applicationContext, settings)
+            }
             return Result.success()
         }
 
@@ -97,8 +104,13 @@ class BackupWorker(
 
         BackupRuntimeState.stopRequested.set(false)
         BackupRuntimeState.setRunning(true)
-        setForeground(createForegroundInfo("Scanning selected folders..."))
-        BackupRuntimeState.setStatus("Scanning ${enabledFolders.size} selected folder(s)...")
+        val scanLabel = if (settings.backupAllMedia) {
+            "all photos & videos"
+        } else {
+            "${enabledFolders.size} selected folder(s)"
+        }
+        setForeground(createForegroundInfo("Scanning $scanLabel..."))
+        BackupRuntimeState.setStatus("Scanning $scanLabel...")
 
         var uploaded = 0L
         var failed = 0L
@@ -111,16 +123,26 @@ class BackupWorker(
                 emptySet()
             }
 
-            val items = scanner.scanSelectedFolders(
-                folders = enabledFolders,
-                minFileSizeBytes = settings.minFileSizeBytes,
-                excludePattern = settings.excludePattern
-            ).let { all ->
-                if (retriesOnly) all.filter { it.path in retryPaths } else all
+            val scanned = if (settings.backupAllMedia) {
+                scanner.scanAllDeviceMedia(
+                    minFileSizeBytes = settings.minFileSizeBytes,
+                    excludePattern = settings.excludePattern
+                )
+            } else {
+                scanner.scanSelectedFolders(
+                    folders = enabledFolders,
+                    minFileSizeBytes = settings.minFileSizeBytes,
+                    excludePattern = settings.excludePattern
+                )
             }
+            val items = if (retriesOnly) scanned.filter { it.path in retryPaths } else scanned
 
             BackupRuntimeState.setQueueCount(items.size)
-            db.writeLog("INFO", "Backup started: ${items.size} candidate(s) from ${enabledFolders.size} folder(s) (Original Quality).")
+            val triggerTag = if (fromContentTrigger) " [auto-detected new media]" else ""
+            db.writeLog(
+                "INFO",
+                "Backup started$triggerTag: ${items.size} candidate(s) from $scanLabel (Original Quality)."
+            )
 
             for ((index, item) in items.withIndex()) {
                 if (isStopped || BackupRuntimeState.stopRequested.get()) {
@@ -237,6 +259,11 @@ class BackupWorker(
             BackupRuntimeState.setRunning(false)
             BackupRuntimeState.setActiveUpload(null)
             BackupRuntimeState.setQueueCount(0)
+            // Always re-arm real-time MediaStore trigger so future photos & videos auto-backup
+            val latest = settingsRepo.load()
+            if (latest.autoStartWatch && latest.realtimeContentTrigger && latest.hasBackupSource() && !BackupRuntimeState.stopRequested.get()) {
+                scheduleContentUriObserver(applicationContext, latest)
+            }
         }
     }
 
@@ -277,9 +304,57 @@ class BackupWorker(
     companion object {
         const val WORK_NAME_ONE_TIME = "gu_backup_once"
         const val WORK_NAME_PERIODIC = "gu_backup_periodic"
+        const val WORK_NAME_CONTENT_TRIGGER = "gu_backup_content_trigger"
         const val KEY_FORCE = "force"
         const val KEY_RETRIES_ONLY = "retries_only"
+        const val KEY_FROM_CONTENT_TRIGGER = "from_content_trigger"
         private const val NOTIF_ID = 4201
+
+        /**
+         * Single entry point used on app startup, boot completed, app upgrade,
+         * setup completion, and settings changes.
+         */
+        fun ensureBackgroundBackupScheduled(context: Context, settings: AppSettings) {
+            val wm = WorkManager.getInstance(context)
+            if (!settings.autoStartWatch || !settings.hasBackupSource()) {
+                wm.cancelUniqueWork(WORK_NAME_PERIODIC)
+                wm.cancelUniqueWork(WORK_NAME_CONTENT_TRIGGER)
+                return
+            }
+            schedulePeriodic(context, settings.sweepIntervalMins, settings.wifiOnly, settings.chargingOnly)
+            if (settings.realtimeContentTrigger) {
+                scheduleContentUriObserver(context, settings)
+            } else {
+                wm.cancelUniqueWork(WORK_NAME_CONTENT_TRIGGER)
+            }
+        }
+
+        /**
+         * Arms a WorkManager ContentUri trigger watching MediaStore Images & Videos.
+         * Android wakes BackupWorker automatically shortly after any new photo or video
+         * is captured or saved — even when the app is closed or swiped away.
+         */
+        fun scheduleContentUriObserver(context: Context, settings: AppSettings) {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .setRequiresCharging(settings.chargingOnly)
+                .addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
+                .addContentUriTrigger(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+                .setTriggerContentUpdateDelay(10L, TimeUnit.SECONDS)
+                .setTriggerContentMaxDelay(60L, TimeUnit.SECONDS)
+                .build()
+
+            val request = OneTimeWorkRequestBuilder<BackupWorker>()
+                .setConstraints(constraints)
+                .setInputData(workDataOf(KEY_FROM_CONTENT_TRIGGER to true))
+                .build()
+
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                WORK_NAME_CONTENT_TRIGGER,
+                ExistingWorkPolicy.REPLACE,
+                request
+            )
+        }
 
         fun enqueueNow(
             context: Context,

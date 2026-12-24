@@ -37,7 +37,11 @@ data class AppSettings(
     @SerialName("active_account")
     val activeAccount: String = "",
     @SerialName("auto_start_watch")
-    val autoStartWatch: Boolean = false,
+    val autoStartWatch: Boolean = true,
+    @SerialName("backup_all_media")
+    val backupAllMedia: Boolean = true,
+    @SerialName("realtime_content_trigger")
+    val realtimeContentTrigger: Boolean = true,
     @SerialName("wifi_only")
     val wifiOnly: Boolean = true,
     @SerialName("charging_only")
@@ -46,6 +50,8 @@ data class AppSettings(
     val setupCompleted: Boolean = false
 ) {
     fun enabledFolders(): List<SelectedFolder> = selectedFolders.filter { it.enabled }
+
+    fun hasBackupSource(): Boolean = backupAllMedia || enabledFolders().isNotEmpty()
 }
 
 @Serializable

@@ -62,8 +62,12 @@ class SettingsRepository(private val context: Context) {
 
     private fun writeWatchDirsTxt(settings: AppSettings) {
         val lines = mutableListOf(
-            "# Managed by GoogleUnlimited Android (selected folders only)",
-            "# Only enabled directories listed below are monitored and backed up."
+            "# Managed by GoogleUnlimited Android",
+            if (settings.backupAllMedia) {
+                "# Mode: Auto-backup ALL photos & videos (real-time ContentUri + periodic sweep)"
+            } else {
+                "# Mode: Selected folders only (only enabled directories below are backed up)"
+            }
         )
         for (folder in settings.selectedFolders) {
             if (folder.enabled) {

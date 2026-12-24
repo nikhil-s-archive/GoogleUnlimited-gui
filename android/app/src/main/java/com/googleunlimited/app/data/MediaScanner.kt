@@ -21,11 +21,47 @@ data class DeviceBucket(
 )
 
 /**
- * Scans ONLY user-selected folders (via MediaStore relative path or SAF tree URI).
- * Lists available device buckets for explicit user selection in the folder picker —
- * NEVER auto-enables or backs up unselected folders.
+ * Scans device media via MediaStore (all photos & videos when `backupAllMedia` is enabled,
+ * or ONLY user-selected folders / SAF tree URIs when in folder-scoped mode).
+ * Skips pending (still-writing) media items on Android 10+.
  */
 class MediaScanner(private val context: Context) {
+
+    /**
+     * Scans ALL supported photos & videos across MediaStore (Camera, Screenshots,
+     * Downloads, WhatsApp, Movies, etc.), respecting minimum size and exclude pattern.
+     */
+    fun scanAllDeviceMedia(
+        minFileSizeBytes: Long,
+        excludePattern: String
+    ): List<LocalMediaItem> {
+        val exclude = excludePattern.trim()
+        val seen = HashSet<String>()
+        val result = mutableListOf<LocalMediaItem>()
+
+        queryMediaStore(
+            collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            normalizedFolder = null,
+            folderDisplayNameOverride = null,
+            minFileSizeBytes = minFileSizeBytes,
+            exclude = exclude,
+            isVideo = false,
+            seen = seen,
+            out = result
+        )
+        queryMediaStore(
+            collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            normalizedFolder = null,
+            folderDisplayNameOverride = null,
+            minFileSizeBytes = minFileSizeBytes,
+            exclude = exclude,
+            isVideo = true,
+            seen = seen,
+            out = result
+        )
+
+        return result.sortedByDescending { it.modifiedAt }
+    }
 
     fun discoverDeviceBuckets(minFileSizeBytes: Long): List<DeviceBucket> {
         val buckets = linkedMapOf<String, Pair<Int, Long>>()
@@ -124,32 +160,32 @@ class MediaScanner(private val context: Context) {
         out: MutableList<LocalMediaItem>
     ) {
         val normalized = folder.path.trimEnd('/')
-        queryMediaStoreForFolder(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            normalized,
-            folder.displayName,
-            minFileSizeBytes,
-            exclude,
+        queryMediaStore(
+            collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            normalizedFolder = normalized,
+            folderDisplayNameOverride = folder.displayName,
+            minFileSizeBytes = minFileSizeBytes,
+            exclude = exclude,
             isVideo = false,
             seen = seen,
             out = out
         )
-        queryMediaStoreForFolder(
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            normalized,
-            folder.displayName,
-            minFileSizeBytes,
-            exclude,
+        queryMediaStore(
+            collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            normalizedFolder = normalized,
+            folderDisplayNameOverride = folder.displayName,
+            minFileSizeBytes = minFileSizeBytes,
+            exclude = exclude,
             isVideo = true,
             seen = seen,
             out = out
         )
     }
 
-    private fun queryMediaStoreForFolder(
+    private fun queryMediaStore(
         collection: Uri,
-        normalizedFolder: String,
-        displayName: String,
+        normalizedFolder: String?,
+        folderDisplayNameOverride: String?,
         minFileSizeBytes: Long,
         exclude: String,
         isVideo: Boolean,
@@ -170,14 +206,24 @@ class MediaScanner(private val context: Context) {
             add(relCol)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 add(MediaStore.MediaColumns.DATA)
+                add(MediaStore.MediaColumns.IS_PENDING)
             }
             if (isVideo) {
                 add(MediaStore.Video.VideoColumns.DURATION)
             }
         }.toTypedArray()
 
-        val selection = "$relCol LIKE ?"
-        val selectionArgs = arrayOf("$normalizedFolder%")
+        val selectionParts = mutableListOf<String>()
+        val selectionArgsList = mutableListOf<String>()
+        if (normalizedFolder != null) {
+            selectionParts += "$relCol LIKE ?"
+            selectionArgsList += "$normalizedFolder%"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            selectionParts += "${MediaStore.MediaColumns.IS_PENDING} = 0"
+        }
+        val selection = selectionParts.takeIf { it.isNotEmpty() }?.joinToString(" AND ")
+        val selectionArgs = selectionArgsList.takeIf { it.isNotEmpty() }?.toTypedArray()
 
         runCatching {
             context.contentResolver.query(
@@ -194,20 +240,33 @@ class MediaScanner(private val context: Context) {
                 val mimeIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
                 val relIdx = c.getColumnIndexOrThrow(relCol)
                 val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                val pendingIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    c.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                } else -1
                 val durIdx = if (isVideo) c.getColumnIndex(MediaStore.Video.VideoColumns.DURATION) else -1
 
                 while (c.moveToNext()) {
+                    if (pendingIdx >= 0 && !c.isNull(pendingIdx) && c.getInt(pendingIdx) != 0) {
+                        continue
+                    }
                     val fileName = c.getString(nameIdx) ?: continue
                     if (!MediaConstants.isSupportedMediaName(fileName)) continue
                     val size = c.getLong(sizeIdx)
                     if (size < minFileSizeBytes) continue
 
-                    val relPath = (c.getString(relIdx) ?: "").trimEnd('/')
+                    val rawRel = c.getString(relIdx) ?: ""
+                    val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        rawRel.trimEnd('/')
+                    } else {
+                        File(rawRel).parent?.trimEnd('/') ?: rawRel.trimEnd('/')
+                    }
                     if (exclude.isNotEmpty() && relPath.contains(exclude, ignoreCase = true)) continue
 
-                    // Match folder prefix cleanly (avoid "Camera" matching "CameraRoll")
-                    val insideFolder = relPath == normalizedFolder || relPath.startsWith("$normalizedFolder/")
-                    if (!insideFolder && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) continue
+                    if (normalizedFolder != null) {
+                        // Match folder prefix cleanly (avoid "Camera" matching "CameraRoll")
+                        val insideFolder = relPath == normalizedFolder || relPath.startsWith("$normalizedFolder/")
+                        if (!insideFolder && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) continue
+                    }
 
                     val id = c.getLong(idIdx)
                     val contentUri = ContentUris.withAppendedId(collection, id).toString()
@@ -222,6 +281,8 @@ class MediaScanner(private val context: Context) {
                         "Unknown"
                     }
                     val durationMs = if (durIdx >= 0 && !c.isNull(durIdx)) c.getLong(durIdx) else 0L
+                    val itemFolderPath = normalizedFolder ?: relPath
+                    val itemFolderName = folderDisplayNameOverride ?: MediaConstants.shortFolderName(relPath)
 
                     out += LocalMediaItem(
                         path = uniqueKey,
@@ -229,8 +290,8 @@ class MediaScanner(private val context: Context) {
                         fileName = fileName,
                         fileSize = size,
                         modifiedAt = modifiedAt,
-                        folderPath = normalizedFolder,
-                        folderName = displayName,
+                        folderPath = itemFolderPath,
+                        folderName = itemFolderName,
                         mimeType = c.getString(mimeIdx) ?: "",
                         durationMs = durationMs
                     )

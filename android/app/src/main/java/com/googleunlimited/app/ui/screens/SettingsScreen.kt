@@ -119,6 +119,18 @@ fun SettingsScreen(
                     Text("Backup behavior", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
 
                     SettingsToggleRow(
+                        title = "Auto-backup all photos & videos",
+                        subtitle = "Automatically back up every photo & video on this device (off = selected folders only)",
+                        checked = settings.backupAllMedia,
+                        onCheckedChange = { onUpdateSettings(settings.copy(backupAllMedia = it)) }
+                    )
+                    SettingsToggleRow(
+                        title = "Real-time new media detection",
+                        subtitle = "Use Android MediaStore trigger to back up new photos & videos automatically",
+                        checked = settings.realtimeContentTrigger,
+                        onCheckedChange = { onUpdateSettings(settings.copy(realtimeContentTrigger = it)) }
+                    )
+                    SettingsToggleRow(
                         title = "Back up on Wi-Fi only",
                         subtitle = "Avoid using mobile data",
                         checked = settings.wifiOnly,
@@ -131,8 +143,8 @@ fun SettingsScreen(
                         onCheckedChange = { onUpdateSettings(settings.copy(chargingOnly = it)) }
                     )
                     SettingsToggleRow(
-                        title = "Auto-start periodic backup",
-                        subtitle = "Run background safety sweeps via WorkManager",
+                        title = "Auto-start background backup",
+                        subtitle = "Re-arm automatically after reboot and run periodic safety sweeps",
                         checked = settings.autoStartWatch,
                         onCheckedChange = { onUpdateSettings(settings.copy(autoStartWatch = it)) }
                     )
