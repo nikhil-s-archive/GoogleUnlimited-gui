@@ -34,21 +34,93 @@ if [[ ! -f "${SRC_DIR}/go.mod" ]]; then
     exit 1
 fi
 
+# Inject Android DNS resolver patch:
+# On Android, /etc/resolv.conf does not exist, so pure-Go (CGO_ENABLED=0) binaries
+# fall back to [::1]:53 and fail with "connection refused".
+# This init() overrides net.DefaultResolver to use DNS servers passed via GU_DNS_SERVERS
+# (supplied by GotohpEngine.kt from Android's ConnectivityManager), with public fallbacks.
+cat << 'EOF' > "${SRC_DIR}/android_dns_fix.go"
+//go:build android_dns
+
+package main
+
+import (
+	"context"
+	"net"
+	"os"
+	"strings"
+	"time"
+)
+
+func init() {
+	raw := strings.TrimSpace(os.Getenv("GU_DNS_SERVERS"))
+	var servers []string
+	seen := make(map[string]bool)
+	addServer := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		if strings.HasPrefix(addr, "[") {
+			if !strings.Contains(addr, "]:") {
+				addr += ":53"
+			}
+		} else if strings.Count(addr, ":") > 1 {
+			// Bare IPv6 address
+			addr = "[" + addr + "]:53"
+		} else if !strings.Contains(addr, ":") {
+			addr += ":53"
+		}
+		if !seen[addr] {
+			seen[addr] = true
+			servers = append(servers, addr)
+		}
+	}
+
+	if raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			addServer(part)
+		}
+	}
+	// Always append reliable IPv4/IPv6 public DNS fallbacks
+	addServer("8.8.8.8:53")
+	addServer("1.1.1.1:53")
+	addServer("8.8.4.4:53")
+	addServer("2001:4860:4860::8888:53")
+
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var lastErr error
+			for _, srv := range servers {
+				conn, err := dialer.DialContext(ctx, network, srv)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
+}
+EOF
+
 build_abi() {
     local abi="$1"
     local goarch="$2"
     local goarm="${3:-}"
     local out_dir="${JNILIBS_DIR}/${abi}"
     mkdir -p "${out_dir}"
-    echo "Building gotohp-cli for ${abi} (linux/${goarch})..."
+    echo "Building gotohp-cli for ${abi} (linux/${goarch}, with android_dns)..."
     (
         cd "${SRC_DIR}"
         if [[ -n "${goarm}" ]]; then
             CGO_ENABLED=0 GOOS=linux GOARCH="${goarch}" GOARM="${goarm}" \
-                go build -tags=cli -trimpath -ldflags="-s -w" -o "${out_dir}/libgotohp.so" .
+                go build -tags="cli,android_dns" -trimpath -ldflags="-s -w" -o "${out_dir}/libgotohp.so" .
         else
             CGO_ENABLED=0 GOOS=linux GOARCH="${goarch}" \
-                go build -tags=cli -trimpath -ldflags="-s -w" -o "${out_dir}/libgotohp.so" .
+                go build -tags="cli,android_dns" -trimpath -ldflags="-s -w" -o "${out_dir}/libgotohp.so" .
         fi
     )
     chmod 755 "${out_dir}/libgotohp.so"

@@ -1,6 +1,7 @@
 package com.googleunlimited.app.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
 import com.googleunlimited.app.data.CredentialStore
 import com.googleunlimited.app.model.AccountInfo
 import com.googleunlimited.app.model.UploadOptions
@@ -41,10 +42,30 @@ class GotohpEngine(
     }
 
     /**
+     * Reads active network DNS server IPs from Android's ConnectivityManager so the
+     * bundled pure-Go `libgotohp.so` binary resolves hostnames without `/etc/resolv.conf`.
+     */
+    private fun resolveSystemDnsServers(): String {
+        val list = linkedSetOf<String>()
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = cm?.activeNetwork
+            val linkProps = network?.let { cm.getLinkProperties(it) }
+            linkProps?.dnsServers?.forEach { inet ->
+                val host = inet.hostAddress?.substringBefore('%')?.trim()
+                if (!host.isNullOrBlank()) list += host
+            }
+        }
+        list += "8.8.8.8"
+        list += "1.1.1.1"
+        list += "8.8.4.4"
+        return list.joinToString(",")
+    }
+
+    /**
      * Builds a ProcessBuilder with Android-safe environment variables required by Go binaries
-     * (`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `TMPDIR`, and `SSL_CERT_DIR`).
-     * Without these, `os.UserConfigDir()` fails with "neither $XDG_CONFIG_HOME nor $HOME are defined"
-     * and Go TLS cannot find Android's system CA certificates.
+     * (`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `TMPDIR`, `SSL_CERT_DIR`,
+     * and `GU_DNS_SERVERS`).
      */
     private fun createProcessBuilder(args: List<String>): ProcessBuilder {
         val homeDir = context.filesDir
@@ -56,6 +77,8 @@ class GotohpEngine(
             File("/apex/com.android.conscrypt/cacerts"),
             File("/system/etc/security/cacerts")
         ).firstOrNull { it.isDirectory && !it.list().isNullOrEmpty() }
+
+        val dnsServers = resolveSystemDnsServers()
 
         return ProcessBuilder(args)
             .directory(homeDir)
@@ -69,6 +92,7 @@ class GotohpEngine(
                 env["TMPDIR"] = cacheDir.absolutePath
                 env["TMP"] = cacheDir.absolutePath
                 env["TEMP"] = cacheDir.absolutePath
+                env["GU_DNS_SERVERS"] = dnsServers
                 if (certDir != null) {
                     env["SSL_CERT_DIR"] = certDir.absolutePath
                 }
