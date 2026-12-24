@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GoogleUnlimited" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/gp_chrome</item>
+        <item name="android:statusBarColor">@color/gp_chrome</item>
+        <item name="android:navigationBarColor">@color/gp_chrome</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

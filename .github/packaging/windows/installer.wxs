@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Google Photos (GoogleUnlimited)"
+           Language="1033"
+           Version="$(var.AppVersion)"
+           Manufacturer="GoogleUnlimited"
+           UpgradeCode="7B9E2E8A-4D1F-4C2B-9A3E-1F5D6C7B8A90">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Google Photos (GoogleUnlimited) is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Feature Id="MainFeature" Title="Google Photos (GoogleUnlimited)" Level="1">
+      <ComponentGroupRef Id="AppComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="GoogleUnlimited" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="GoogleUnlimited" />
+      </Directory>
+    </Directory>
+
+    <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
+      <Component Id="GuiBinary" Guid="A1B2C3D4-E5F6-4789-80AB-CDEF01234567" Win64="yes">
+        <File Id="GuiExe" Source="pkg-win\google-unlimited-gui.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="GotohpBinary" Guid="B2C3D4E5-F6A7-4890-91BC-DEF012345678" Win64="yes">
+        <File Id="GotohpExe" Source="pkg-win\gotohp-cli-x64.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeFile" Guid="C3D4E5F6-A7B8-4901-A2CD-EF0123456789" Win64="yes">
+        <File Id="ReadmeMd" Source="README.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcut" Guid="D4E5F6A7-B8C9-4012-B3DE-F01234567890" Win64="yes">
+        <Shortcut Id="AppStartMenuShortcut"
+                  Name="Google Photos (GoogleUnlimited)"
+                  Description="Backup selected folders in Original Quality"
+                  Target="[INSTALLFOLDER]google-unlimited-gui.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\GoogleUnlimited" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Product>
+</Wix>

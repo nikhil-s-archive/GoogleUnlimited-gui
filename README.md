@@ -18,6 +18,7 @@
   - [Windows](#windows-quick-start)
   - [macOS](#macos-quick-start)
   - [Linux](#linux-quick-start)
+  - [Android](#android-app)
 - [Authentication and Account Setup](#authentication-and-account-setup)
 - [Commands Reference](#commands-reference)
 - [Folder Monitoring & Supported Media](#folder-monitoring--supported-media)
@@ -177,6 +178,16 @@ The upload engine communicates directly with Google's mobile upload endpoints us
    ```bash
    ./google-unlimited.sh watch
    ```
+
+---
+
+### Android App
+
+A native Kotlin + Jetpack Compose Android app lives in [`android/`](android/README.md), featuring:
+- **In-app Google Embedded Setup login** (automatically captures `oauth_token` inside the app without DevTools).
+- **Google Photos navigation** (bottom bar with **Photos**, **Collections**, and **Updates**, expandable search bar, swipeable lightbox, and account sheet).
+- **Original Quality locked** with exact `gphotos.db` schema and 41 supported media formats.
+- Automated multi-platform builds & releases (Linux, Windows, macOS, Android) via `.github/workflows/release-all-platforms.yml`.
 
 ---
 

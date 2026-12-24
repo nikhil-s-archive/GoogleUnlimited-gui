@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="gp_chrome">#131314</color>
+    <color name="gp_surface">#1B1C1D</color>
+    <color name="gp_nav_active">#004A77</color>
+    <color name="gp_accent_blue">#A8C7FA</color>
+    <color name="gp_accent_blue_solid">#0B57D0</color>
+</resources>

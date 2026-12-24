@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Google Photos</string>
+    <string name="notif_channel_backup">Original Quality Backup</string>
+    <string name="notif_channel_backup_desc">Progress notifications while backing up selected folders in Original Quality</string>
+</resources>

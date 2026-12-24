@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pinwheel-inspired geometric emblem in Google Photos palette -->
+    <path
+        android:fillColor="#F28B82"
+        android:pathData="M54,54 L54,28 A13,13 0 0,1 67,41 L67,54 Z" />
+    <path
+        android:fillColor="#FDD663"
+        android:pathData="M54,54 L28,54 A13,13 0 0,1 41,41 L54,41 Z" />
+    <path
+        android:fillColor="#81C995"
+        android:pathData="M54,54 L54,80 A13,13 0 0,1 41,67 L41,54 Z" />
+    <path
+        android:fillColor="#A8C7FA"
+        android:pathData="M54,54 L80,54 A13,13 0 0,1 67,67 L54,67 Z" />
+</vector>

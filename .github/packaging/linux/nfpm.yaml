@@ -1,0 +1,30 @@
+name: "google-unlimited"
+arch: "${ARCH}"
+platform: "linux"
+version: "${VERSION}"
+section: "graphics"
+priority: "optional"
+maintainer: "GoogleUnlimited Contributors"
+description: |
+  Google Photos (GoogleUnlimited) desktop GUI.
+  Back up only selected folders in highest Original Quality with SHA-256 deduplication.
+homepage: "https://github.com/nikhil-s-archive/GoogleUnlimited-gui"
+license: "MIT"
+
+contents:
+  - src: ./pkg-root/usr/bin/google-unlimited-gui
+    dst: /usr/bin/google-unlimited-gui
+    file_info:
+      mode: 0755
+  - src: ./pkg-root/usr/bin/gotohp-cli
+    dst: /usr/bin/gotohp-cli
+    file_info:
+      mode: 0755
+  - src: ./pkg-root/usr/share/applications/google-unlimited.desktop
+    dst: /usr/share/applications/google-unlimited.desktop
+    file_info:
+      mode: 0644
+  - src: ./pkg-root/usr/share/icons/hicolor/scalable/apps/google-unlimited.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/google-unlimited.svg
+    file_info:
+      mode: 0644

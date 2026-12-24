@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Google Photos (GoogleUnlimited)
+Comment=Backup selected folders to Google Photos in Original Quality
+Exec=google-unlimited-gui
+Icon=google-unlimited
+Terminal=false
+Categories=Graphics;Photography;Utility;
+StartupNotify=true

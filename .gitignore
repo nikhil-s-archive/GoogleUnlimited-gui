@@ -4,6 +4,7 @@
 *.db-shm
 gphotos.db
 watch_dirs.txt
+gu_settings.json
 skill-first-workflow.md
 gemini.md
 
@@ -12,7 +13,6 @@ gotohp.config
 *.config
 *.key
 *.token
-.
 
 # Logs & Temporary Files
 *.log
@@ -25,6 +25,17 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
+
+# Rust build artifacts
+/target/
+
+# Android build artifacts
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.keystore
+*.jks
 
 # IDE Settings
 .vscode/
