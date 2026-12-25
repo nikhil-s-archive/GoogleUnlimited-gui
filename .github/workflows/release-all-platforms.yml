@@ -274,10 +274,8 @@ jobs:
 
   build-macos:
     name: macOS Universal (.dmg, .pkg, .zip with .app)
-    # Disabled for now; remove the line below to re-enable macOS builds.
-    if: false
     needs: prepare
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -419,7 +417,7 @@ jobs:
   build-ios:
     name: iOS (.ipa unsigned, sideload-ready)
     needs: prepare
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     defaults:
       run:
         working-directory: ios
@@ -483,8 +481,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [ prepare, build-linux-x64, build-linux-arm64, build-windows, build-android, build-ios ]
-    if: ${{ always() && needs.prepare.outputs.should_release == 'true' && needs.build-linux-x64.result == 'success' && needs.build-windows.result == 'success' && needs.build-android.result == 'success' && needs.build-ios.result == 'success' }}
+    needs: [ prepare, build-linux-x64, build-linux-arm64, build-windows, build-macos, build-android, build-ios ]
+    if: ${{ always() && needs.prepare.outputs.should_release == 'true' && needs.build-linux-x64.result == 'success' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && needs.build-ios.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

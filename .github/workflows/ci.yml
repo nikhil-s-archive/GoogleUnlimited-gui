@@ -82,7 +82,7 @@ jobs:
 
   test-macos:
     name: macOS Regression Tests (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     needs: lint-and-validate
     steps:
       - name: Checkout Code
