@@ -4,6 +4,7 @@ use crate::gotohp::{upload_file_highest_quality, UploadOptions};
 use crate::media::{
     compute_sha256, format_bytes, is_eligible_media, scan_folder, wait_for_file_ready, Readiness,
 };
+use crate::thumbs::is_video_extension;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::VecDeque;
@@ -39,12 +40,28 @@ pub struct ActiveUploadInfo {
     pub folder_album: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct QueueProgress {
+    pub total_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub current_file_uploaded_bytes: u64,
+    pub total_photos: usize,
+    pub uploaded_photos: usize,
+    pub total_videos: usize,
+    pub uploaded_videos: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
+    pub remaining_count: usize,
+    pub elapsed_secs: f32,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     WatchingChanged(bool),
     StatusText(String),
     ActiveUpload(Option<ActiveUploadInfo>),
     QueueCount(usize),
+    QueueProgress(QueueProgress),
     SessionCounts { uploaded: u64, failed: u64, skipped: u64 },
     DataUpdated,
     Toast { is_error: bool, message: String },
@@ -89,6 +106,21 @@ struct QueuedItem {
     path: PathBuf,
     album: String,
     force: bool,
+    size: u64,
+    is_video: bool,
+}
+
+fn emit_progress(
+    evt_tx: &Sender<WorkerEvent>,
+    progress: &mut QueueProgress,
+    queue_len: usize,
+    batch_started: Option<Instant>,
+) {
+    progress.remaining_count = queue_len;
+    progress.elapsed_secs = batch_started
+        .map(|s| s.elapsed().as_secs_f32())
+        .unwrap_or(0.0);
+    let _ = evt_tx.send(WorkerEvent::QueueProgress(progress.clone()));
 }
 
 fn worker_loop(
@@ -107,6 +139,11 @@ fn worker_loop(
     let mut session_uploaded = 0u64;
     let mut session_failed = 0u64;
     let mut session_skipped = 0u64;
+    let mut progress = QueueProgress::default();
+    let mut batch_started: Option<Instant> = None;
+    // Reuse one persistent SQLite connection inside the worker thread to avoid
+    // repeated WAL/schema/chmod overhead on every single file.
+    let mut db_conn = Database::open(&paths.db_path).ok();
 
     loop {
         // Drain incoming commands
@@ -133,7 +170,8 @@ fn worker_loop(
                     let _ = evt_tx.send(WorkerEvent::WatchingChanged(watching));
 
                     if watching {
-                        log_db(
+                        log_db_opt(
+                            &mut db_conn,
                             &paths,
                             "INFO",
                             &format!(
@@ -141,7 +179,15 @@ fn worker_loop(
                                 enabled.len()
                             ),
                         );
-                        enqueue_folders(&enabled, &current_settings, false, &mut queue, &evt_tx);
+                        enqueue_folders(
+                            &enabled,
+                            &current_settings,
+                            false,
+                            &mut queue,
+                            &mut progress,
+                            &mut batch_started,
+                            &evt_tx,
+                        );
                         last_sweep = Instant::now();
                         last_retry = Instant::now();
                         let _ = evt_tx.send(WorkerEvent::DataUpdated);
@@ -152,11 +198,14 @@ fn worker_loop(
                     watching = false;
                     _watcher = None;
                     queue.clear();
+                    progress = QueueProgress::default();
+                    batch_started = None;
                     let _ = evt_tx.send(WorkerEvent::WatchingChanged(false));
                     let _ = evt_tx.send(WorkerEvent::QueueCount(0));
+                    let _ = evt_tx.send(WorkerEvent::QueueProgress(progress.clone()));
                     let _ = evt_tx.send(WorkerEvent::ActiveUpload(None));
                     let _ = evt_tx.send(WorkerEvent::StatusText("Stopped".to_string()));
-                    log_db(&paths, "INFO", "Watcher stopped by user.");
+                    log_db_opt(&mut db_conn, &paths, "INFO", "Watcher stopped by user.");
                     let _ = evt_tx.send(WorkerEvent::DataUpdated);
                 }
                 WorkerCommand::ScanNow { settings, force } => {
@@ -170,7 +219,15 @@ fn worker_loop(
                         continue;
                     }
                     stop_flag.store(false, Ordering::Relaxed);
-                    enqueue_folders(&enabled, &current_settings, force, &mut queue, &evt_tx);
+                    enqueue_folders(
+                        &enabled,
+                        &current_settings,
+                        force,
+                        &mut queue,
+                        &mut progress,
+                        &mut batch_started,
+                        &evt_tx,
+                    );
                     let _ = evt_tx.send(WorkerEvent::StatusText(format!(
                         "Queued {} file(s) from selected folder(s)",
                         queue.len()
@@ -179,7 +236,15 @@ fn worker_loop(
                 WorkerCommand::RetryFailed(settings) => {
                     current_settings = settings;
                     stop_flag.store(false, Ordering::Relaxed);
-                    enqueue_retries(&paths, &current_settings, &mut queue, &evt_tx);
+                    enqueue_retries(
+                        &mut db_conn,
+                        &paths,
+                        &current_settings,
+                        &mut queue,
+                        &mut progress,
+                        &mut batch_started,
+                        &evt_tx,
+                    );
                 }
                 WorkerCommand::UpdateSettings(settings) => {
                     current_settings = settings;
@@ -217,11 +282,32 @@ fn worker_loop(
                     let enabled = current_settings.enabled_folders();
                     for p in event.paths {
                         if let Some(folder) = find_owning_folder(&p, &enabled) {
-                            if is_eligible_media(&p, current_settings.min_file_size_bytes).is_some()
-                            {
+                            if let Some(size) = is_eligible_media(&p, current_settings.min_file_size_bytes) {
                                 let album = resolve_album(folder, &current_settings);
-                                push_unique(&mut queue, QueuedItem { path: p, album, force: false });
-                                let _ = evt_tx.send(WorkerEvent::QueueCount(queue.len()));
+                                let is_video = is_video_extension(&p.to_string_lossy());
+                                if push_unique(
+                                    &mut queue,
+                                    QueuedItem {
+                                        path: p,
+                                        album,
+                                        force: false,
+                                        size,
+                                        is_video,
+                                    },
+                                ) {
+                                    if batch_started.is_none() {
+                                        progress = QueueProgress::default();
+                                        batch_started = Some(Instant::now());
+                                    }
+                                    progress.total_bytes = progress.total_bytes.saturating_add(size);
+                                    if is_video {
+                                        progress.total_videos += 1;
+                                    } else {
+                                        progress.total_photos += 1;
+                                    }
+                                    let _ = evt_tx.send(WorkerEvent::QueueCount(queue.len()));
+                                    emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
+                                }
                             }
                         }
                     }
@@ -234,14 +320,30 @@ fn worker_loop(
             let interval = Duration::from_secs(current_settings.sweep_interval_mins * 60);
             if last_sweep.elapsed() >= interval {
                 let enabled = current_settings.enabled_folders();
-                enqueue_folders(&enabled, &current_settings, false, &mut queue, &evt_tx);
+                enqueue_folders(
+                    &enabled,
+                    &current_settings,
+                    false,
+                    &mut queue,
+                    &mut progress,
+                    &mut batch_started,
+                    &evt_tx,
+                );
                 last_sweep = Instant::now();
             }
         }
 
         // Periodic retry queue flush every 30s
         if watching && last_retry.elapsed() >= Duration::from_secs(30) {
-            enqueue_retries(&paths, &current_settings, &mut queue, &evt_tx);
+            enqueue_retries(
+                &mut db_conn,
+                &paths,
+                &current_settings,
+                &mut queue,
+                &mut progress,
+                &mut batch_started,
+                &evt_tx,
+            );
             last_retry = Instant::now();
         }
 
@@ -255,6 +357,8 @@ fn worker_loop(
             let Some(file_size) =
                 is_eligible_media(&item.path, current_settings.min_file_size_bytes)
             else {
+                subtract_item_from_totals(&mut progress, &item);
+                emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
                 continue;
             };
 
@@ -265,25 +369,48 @@ fn worker_loop(
                 .unwrap_or_default();
             let path_str = item.path.to_string_lossy().to_string();
 
-            // Dedup check against gphotos.db
-            let content_hash = compute_sha256(&item.path).unwrap_or_default();
+            if db_conn.is_none() {
+                db_conn = Database::open(&paths.db_path).ok();
+            }
+
+            // Fast dedup check FIRST (path / file_name+size) before computing expensive SHA-256!
             if !item.force {
-                if let Ok(db) = Database::open(&paths.db_path) {
+                if let Some(db) = db_conn.as_ref() {
                     if db
-                        .is_uploaded(
-                            &path_str,
-                            &file_name,
-                            file_size,
-                            (!content_hash.is_empty()).then_some(content_hash.as_str()),
-                        )
+                        .is_uploaded(&path_str, &file_name, file_size, None)
                         .unwrap_or(false)
                     {
                         session_skipped += 1;
+                        progress.skipped_count += 1;
+                        subtract_item_from_totals(&mut progress, &item);
                         let _ = evt_tx.send(WorkerEvent::SessionCounts {
                             uploaded: session_uploaded,
                             failed: session_failed,
                             skipped: session_skipped,
                         });
+                        emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
+                        continue;
+                    }
+                }
+            }
+
+            // Full content-hash dedup check
+            let content_hash = compute_sha256(&item.path).unwrap_or_default();
+            if !item.force && !content_hash.is_empty() {
+                if let Some(db) = db_conn.as_ref() {
+                    if db
+                        .is_uploaded(&path_str, &file_name, file_size, Some(content_hash.as_str()))
+                        .unwrap_or(false)
+                    {
+                        session_skipped += 1;
+                        progress.skipped_count += 1;
+                        subtract_item_from_totals(&mut progress, &item);
+                        let _ = evt_tx.send(WorkerEvent::SessionCounts {
+                            uploaded: session_uploaded,
+                            failed: session_failed,
+                            skipped: session_skipped,
+                        });
+                        emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
                         continue;
                     }
                 }
@@ -295,13 +422,15 @@ fn worker_loop(
 
             match wait_for_file_ready(&item.path, 30, &stop_flag) {
                 Readiness::Missing => {
-                    if let Ok(db) = Database::open(&paths.db_path) {
+                    if let Some(db) = db_conn.as_ref() {
                         let _ = db.remove_retry(&path_str);
                     }
+                    subtract_item_from_totals(&mut progress, &item);
+                    emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
                     continue;
                 }
                 Readiness::StillLockedOrGrowing => {
-                    if let Ok(db) = Database::open(&paths.db_path) {
+                    if let Some(db) = db_conn.as_ref() {
                         let prev = db.get_retry_attempts(&path_str).unwrap_or(0);
                         let _ = db.save_retry(&path_str, prev);
                         let _ = db.write_log(
@@ -309,6 +438,9 @@ fn worker_loop(
                             &format!("File still downloading/locked ({file_name}) — queued for retry."),
                         );
                     }
+                    progress.failed_count += 1;
+                    subtract_item_from_totals(&mut progress, &item);
+                    emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
                     let _ = evt_tx.send(WorkerEvent::DataUpdated);
                     continue;
                 }
@@ -333,32 +465,44 @@ fn worker_loop(
                     .then_some(current_settings.exclude_pattern.trim().to_string()),
             };
 
+            progress.current_file_uploaded_bytes = 0;
+            emit_progress(&evt_tx, &mut progress, queue.len() + 1, batch_started);
+
             let outcome = upload_file_highest_quality(
                 &paths,
                 &item.path,
                 file_size,
                 &opts,
                 &stop_flag,
-                |progress, uploaded_bytes, elapsed| {
+                |ratio, uploaded_bytes, elapsed| {
+                    progress.current_file_uploaded_bytes = uploaded_bytes.min(file_size);
+                    emit_progress(&evt_tx, &mut progress, queue.len() + 1, batch_started);
                     let _ = evt_tx.send(WorkerEvent::ActiveUpload(Some(ActiveUploadInfo {
                         file_name: file_name.clone(),
                         path: path_str.clone(),
                         total_bytes: file_size,
                         uploaded_bytes,
-                        progress,
+                        progress: ratio,
                         elapsed_secs: elapsed.as_secs_f32(),
                         folder_album: item.album.clone(),
                     })));
                 },
             );
 
+            progress.current_file_uploaded_bytes = 0;
             let _ = evt_tx.send(WorkerEvent::ActiveUpload(None));
 
             if outcome.success {
                 session_uploaded += 1;
+                progress.uploaded_bytes = progress.uploaded_bytes.saturating_add(item.size.max(file_size));
+                if item.is_video {
+                    progress.uploaded_videos += 1;
+                } else {
+                    progress.uploaded_photos += 1;
+                }
                 let secs = outcome.duration.as_secs_f64().max(1.0);
                 let speed = format_bytes((file_size as f64 / secs) as u64);
-                if let Ok(db) = Database::open(&paths.db_path) {
+                if let Some(db) = db_conn.as_ref() {
                     let _ = db.save_upload(
                         &path_str,
                         &outcome.media_key,
@@ -378,13 +522,15 @@ fn worker_loop(
 
                 if current_settings.delete_after_upload {
                     if std::fs::remove_file(&item.path).is_ok() {
-                        log_db(
+                        log_db_opt(
+                            &mut db_conn,
                             &paths,
                             "INFO",
                             &format!("DELETED | {file_name} (after verified upload)"),
                         );
                     } else {
-                        log_db(
+                        log_db_opt(
+                            &mut db_conn,
                             &paths,
                             "WARN",
                             &format!("Could not delete local file after upload: {file_name}"),
@@ -393,7 +539,8 @@ fn worker_loop(
                 }
             } else {
                 session_failed += 1;
-                if let Ok(db) = Database::open(&paths.db_path) {
+                progress.failed_count += 1;
+                if let Some(db) = db_conn.as_ref() {
                     let attempts = db.get_retry_attempts(&path_str).unwrap_or(0) + 1;
                     if outcome.timed_out {
                         let _ = db.write_log(
@@ -420,11 +567,15 @@ fn worker_loop(
                 }
             }
 
+            if queue.is_empty() {
+                batch_started = None;
+            }
             let _ = evt_tx.send(WorkerEvent::SessionCounts {
                 uploaded: session_uploaded,
                 failed: session_failed,
                 skipped: session_skipped,
             });
+            emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
             let _ = evt_tx.send(WorkerEvent::DataUpdated);
             let _ = evt_tx.send(WorkerEvent::StatusText(if watching {
                 "Watching selected folder(s)...".to_string()
@@ -434,6 +585,15 @@ fn worker_loop(
         } else {
             thread::sleep(Duration::from_millis(120));
         }
+    }
+}
+
+fn subtract_item_from_totals(progress: &mut QueueProgress, item: &QueuedItem) {
+    progress.total_bytes = progress.total_bytes.saturating_sub(item.size);
+    if item.is_video {
+        progress.total_videos = progress.total_videos.saturating_sub(1);
+    } else {
+        progress.total_photos = progress.total_photos.saturating_sub(1);
     }
 }
 
@@ -491,8 +651,11 @@ fn enqueue_folders(
     settings: &AppSettings,
     force: bool,
     queue: &mut VecDeque<QueuedItem>,
+    progress: &mut QueueProgress,
+    batch_started: &mut Option<Instant>,
     evt_tx: &Sender<WorkerEvent>,
 ) {
+    let was_empty = queue.is_empty() && batch_started.is_none();
     let mut added = 0usize;
     for folder in folders {
         if !folder.path.is_dir() {
@@ -505,19 +668,34 @@ fn enqueue_folders(
             &settings.exclude_pattern,
         );
         for path in files {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let is_video = is_video_extension(&path.to_string_lossy());
             if push_unique(
                 queue,
                 QueuedItem {
                     path,
                     album: album.clone(),
                     force,
+                    size,
+                    is_video,
                 },
             ) {
+                if was_empty && added == 0 {
+                    *progress = QueueProgress::default();
+                    *batch_started = Some(Instant::now());
+                }
+                progress.total_bytes = progress.total_bytes.saturating_add(size);
+                if is_video {
+                    progress.total_videos += 1;
+                } else {
+                    progress.total_photos += 1;
+                }
                 added += 1;
             }
         }
     }
     let _ = evt_tx.send(WorkerEvent::QueueCount(queue.len()));
+    emit_progress(evt_tx, progress, queue.len(), *batch_started);
     if added > 0 {
         let _ = evt_tx.send(WorkerEvent::StatusText(format!(
             "Queued {added} file(s) from selected folder(s)"
@@ -526,18 +704,26 @@ fn enqueue_folders(
 }
 
 fn enqueue_retries(
+    db_conn: &mut Option<Database>,
     paths: &AppPaths,
     settings: &AppSettings,
     queue: &mut VecDeque<QueuedItem>,
+    progress: &mut QueueProgress,
+    batch_started: &mut Option<Instant>,
     evt_tx: &Sender<WorkerEvent>,
 ) {
     let enabled = settings.enabled_folders();
-    let Ok(db) = Database::open(&paths.db_path) else {
+    if db_conn.is_none() {
+        *db_conn = Database::open(&paths.db_path).ok();
+    }
+    let Some(db) = db_conn.as_ref() else {
         return;
     };
     let Ok(retries) = db.list_pending_retries() else {
         return;
     };
+    let was_empty = queue.is_empty() && batch_started.is_none();
+    let mut added = 0usize;
     for r in retries {
         if r.attempts >= 3 {
             continue;
@@ -550,17 +736,34 @@ fn enqueue_retries(
         // Only retry files that belong to an enabled selected folder
         if let Some(folder) = find_owning_folder(&p, &enabled) {
             let album = resolve_album(folder, settings);
-            push_unique(
+            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let is_video = is_video_extension(&p.to_string_lossy());
+            if push_unique(
                 queue,
                 QueuedItem {
                     path: p,
                     album,
                     force: false,
+                    size,
+                    is_video,
                 },
-            );
+            ) {
+                if was_empty && added == 0 {
+                    *progress = QueueProgress::default();
+                    *batch_started = Some(Instant::now());
+                }
+                progress.total_bytes = progress.total_bytes.saturating_add(size);
+                if is_video {
+                    progress.total_videos += 1;
+                } else {
+                    progress.total_photos += 1;
+                }
+                added += 1;
+            }
         }
     }
     let _ = evt_tx.send(WorkerEvent::QueueCount(queue.len()));
+    emit_progress(evt_tx, progress, queue.len(), *batch_started);
 }
 
 fn find_owning_folder<'a>(path: &Path, folders: &'a [SelectedFolder]) -> Option<&'a SelectedFolder> {
@@ -584,8 +787,11 @@ fn push_unique(queue: &mut VecDeque<QueuedItem>, item: QueuedItem) -> bool {
     }
 }
 
-fn log_db(paths: &AppPaths, level: &str, msg: &str) {
-    if let Ok(db) = Database::open(&paths.db_path) {
+fn log_db_opt(db_conn: &mut Option<Database>, paths: &AppPaths, level: &str, msg: &str) {
+    if db_conn.is_none() {
+        *db_conn = Database::open(&paths.db_path).ok();
+    }
+    if let Some(db) = db_conn.as_ref() {
         let _ = db.write_log(level, msg);
     }
 }

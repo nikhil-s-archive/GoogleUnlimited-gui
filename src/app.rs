@@ -10,7 +10,9 @@ use crate::thumbs::{
     can_preview_extension, format_duration, is_gif_extension, is_raw_extension, is_video_extension,
     ThumbnailLoader,
 };
-use crate::worker::{ActiveUploadInfo, WorkerCommand, WorkerEvent, WorkerHandle};
+use crate::worker::{
+    ActiveUploadInfo, QueueProgress, WorkerCommand, WorkerEvent, WorkerHandle,
+};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{
     self, pos2, Align2, Color32, CornerRadius, FontId, Key, Rect, RichText, Sense, Stroke,
@@ -116,6 +118,13 @@ struct GalleryItem {
     content_hash: String,
 }
 
+struct DbSnapshot {
+    stats: Option<DbStats>,
+    uploads: Option<Vec<UploadRecord>>,
+    retries: Option<Vec<RetryRecord>>,
+    logs: Option<Vec<LogRecord>>,
+}
+
 pub struct GoogleUnlimitedApp {
     paths: AppPaths,
     settings: AppSettings,
@@ -134,11 +143,26 @@ pub struct GoogleUnlimitedApp {
     scanning_local: bool,
     local_files: Vec<LocalMediaItem>,
 
+    // Non-blocking background DB refresh (prevents UI freezes under SQLite lock)
+    db_tx: Sender<DbSnapshot>,
+    db_rx: Receiver<DbSnapshot>,
+    refreshing_db: bool,
+
+    // Non-blocking background account list refresh (prevents UI freezes on gotohp-cli)
+    acct_tx: Sender<Result<Vec<AccountInfo>, String>>,
+    acct_rx: Receiver<Result<Vec<AccountInfo>, String>>,
+    refreshing_accounts: bool,
+
+    // Non-blocking background folder stats calculator (prevents UI freezes on WalkDir)
+    fstats_tx: Sender<(PathBuf, (usize, u64))>,
+    fstats_rx: Receiver<(PathBuf, (usize, u64))>,
+
     view: View,
     watching: bool,
     status_text: String,
     active_upload: Option<ActiveUploadInfo>,
     queue_count: usize,
+    queue_progress: QueueProgress,
     session_uploaded: u64,
     session_failed: u64,
     session_skipped: u64,
@@ -205,6 +229,9 @@ impl GoogleUnlimitedApp {
         let thumb_loader = ThumbnailLoader::spawn(3);
         let (pick_tx, pick_rx) = unbounded();
         let (scan_tx, scan_rx) = unbounded();
+        let (db_tx, db_rx) = unbounded();
+        let (acct_tx, acct_rx) = unbounded();
+        let (fstats_tx, fstats_rx) = unbounded();
 
         let mut app = Self {
             paths,
@@ -219,11 +246,20 @@ impl GoogleUnlimitedApp {
             scan_rx,
             scanning_local: false,
             local_files: Vec::new(),
+            db_tx,
+            db_rx,
+            refreshing_db: false,
+            acct_tx,
+            acct_rx,
+            refreshing_accounts: false,
+            fstats_tx,
+            fstats_rx,
             view: View::Photos,
             watching: false,
             status_text: "Ready".to_string(),
             active_upload: None,
             queue_count: 0,
+            queue_progress: QueueProgress::default(),
             session_uploaded: 0,
             session_failed: 0,
             session_skipped: 0,
@@ -394,20 +430,40 @@ impl GoogleUnlimitedApp {
     }
 
     fn refresh_db_data(&mut self) {
-        let filter = self.log_filter.as_db_param();
-        let fetched = self.ensure_db().map(|db| {
-            (
-                db.stats().ok(),
-                db.all_uploads().ok(),
-                db.list_pending_retries().ok(),
-                db.recent_logs(200, filter).ok(),
-            )
+        if self.refreshing_db {
+            return;
+        }
+        self.refreshing_db = true;
+        self.last_refresh = Instant::now();
+        let db_path = self.paths.db_path.clone();
+        let filter = self.log_filter.as_db_param().map(str::to_string);
+        let tx = self.db_tx.clone();
+        thread::spawn(move || {
+            let snap = match Database::open(&db_path) {
+                Ok(db) => DbSnapshot {
+                    stats: db.stats().ok(),
+                    uploads: db.all_uploads().ok(),
+                    retries: db.list_pending_retries().ok(),
+                    logs: db.recent_logs(200, filter.as_deref()).ok(),
+                },
+                Err(_) => DbSnapshot {
+                    stats: None,
+                    uploads: None,
+                    retries: None,
+                    logs: None,
+                },
+            };
+            let _ = tx.send(snap);
         });
-        if let Some((s, u, r, l)) = fetched {
-            if let Some(s) = s {
+    }
+
+    fn poll_db_refresh(&mut self) {
+        while let Ok(snap) = self.db_rx.try_recv() {
+            self.refreshing_db = false;
+            if let Some(s) = snap.stats {
                 self.stats = s;
             }
-            if let Some(u) = u {
+            if let Some(u) = snap.uploads {
                 if u.len() != self.all_uploads.len()
                     || u.first().map(|x| &x.path) != self.all_uploads.first().map(|x| &x.path)
                 {
@@ -415,32 +471,55 @@ impl GoogleUnlimitedApp {
                 }
                 self.all_uploads = u;
             }
-            if let Some(r) = r {
+            if let Some(r) = snap.retries {
                 self.retries = r;
             }
-            if let Some(l) = l {
+            if let Some(l) = snap.logs {
                 self.logs = l;
             }
         }
-        self.last_refresh = Instant::now();
     }
 
     fn refresh_accounts(&mut self) {
-        match list_accounts(&self.paths) {
-            Ok(list) => self.accounts = list,
-            Err(e) => {
-                self.account_status = Some((false, format!("Could not list accounts: {e}")));
+        if self.refreshing_accounts {
+            return;
+        }
+        self.refreshing_accounts = true;
+        let paths = self.paths.clone();
+        let tx = self.acct_tx.clone();
+        thread::spawn(move || {
+            let res = list_accounts(&paths).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_accounts_refresh(&mut self) {
+        while let Ok(res) = self.acct_rx.try_recv() {
+            self.refreshing_accounts = false;
+            match res {
+                Ok(list) => self.accounts = list,
+                Err(e) => {
+                    self.account_status = Some((false, format!("Could not list accounts: {e}")));
+                }
             }
         }
     }
 
     fn refresh_folder_stats(&mut self, path: &PathBuf) {
-        let stats = folder_media_stats(
-            path,
-            self.settings.min_file_size_bytes,
-            &self.settings.exclude_pattern,
-        );
-        self.folder_stats_cache.insert(path.clone(), stats);
+        let p = path.clone();
+        let min_bytes = self.settings.min_file_size_bytes;
+        let exclude = self.settings.exclude_pattern.clone();
+        let tx = self.fstats_tx.clone();
+        thread::spawn(move || {
+            let stats = folder_media_stats(&p, min_bytes, &exclude);
+            let _ = tx.send((p, stats));
+        });
+    }
+
+    fn poll_folder_stats(&mut self) {
+        while let Ok((p, stats)) = self.fstats_rx.try_recv() {
+            self.folder_stats_cache.insert(p, stats);
+        }
     }
 
     fn add_folder_path(&mut self, path: PathBuf) {
@@ -628,6 +707,7 @@ impl GoogleUnlimitedApp {
                 WorkerEvent::StatusText(t) => self.status_text = t,
                 WorkerEvent::ActiveUpload(info) => self.active_upload = info,
                 WorkerEvent::QueueCount(c) => self.queue_count = c,
+                WorkerEvent::QueueProgress(p) => self.queue_progress = p,
                 WorkerEvent::SessionCounts {
                     uploaded,
                     failed,
@@ -834,6 +914,9 @@ impl eframe::App for GoogleUnlimitedApp {
         self.handle_shortcuts(ctx);
         self.poll_folder_picker();
         self.poll_local_scan();
+        self.poll_db_refresh();
+        self.poll_accounts_refresh();
+        self.poll_folder_stats();
         self.poll_worker_events();
         let loaded_thumb = self.poll_thumbnails(ctx);
 
@@ -848,15 +931,26 @@ impl eframe::App for GoogleUnlimitedApp {
             self.thumb_requested.len() > self.thumb_textures.len() + self.thumb_failed.len();
         let pending_full =
             self.full_requested.len() > self.full_textures.len() + self.full_failed.len();
-
-        if loaded_thumb || pending_thumbs || pending_full {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.watching
+        let focused = ctx.input(|i| i.focused);
+        let has_bg_activity = self.watching
             || self.picking_folder
             || self.scanning_local
+            || self.refreshing_db
+            || self.refreshing_accounts
             || self.active_upload.is_some()
-        {
-            ctx.request_repaint_after(Duration::from_millis(120));
+            || self.queue_progress.remaining_count > 0;
+
+        // Avoid burning CPU / triggering OS "Not Responding" when unfocused in background.
+        if !focused {
+            if has_bg_activity {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        } else if loaded_thumb {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if pending_thumbs || pending_full {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if has_bg_activity {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
 
         // Top bar (64px, #131314)
@@ -1269,53 +1363,244 @@ impl eframe::App for GoogleUnlimitedApp {
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
 
-                        if let Some(info) = &self.active_upload {
+                        if self.active_upload.is_some()
+                            || self.queue_progress.remaining_count > 0
+                            || (self.queue_progress.total_bytes > 0
+                                && self.queue_progress.uploaded_bytes < self.queue_progress.total_bytes)
+                        {
+                            let qp = &self.queue_progress;
+                            let total_bytes = qp.total_bytes.max(
+                                self.active_upload
+                                    .as_ref()
+                                    .map(|a| a.total_bytes)
+                                    .unwrap_or(0),
+                            );
+                            let done_bytes = (qp.uploaded_bytes + qp.current_file_uploaded_bytes)
+                                .min(total_bytes);
+                            let rem_bytes = total_bytes.saturating_sub(done_bytes);
+                            let overall_ratio = if total_bytes > 0 {
+                                (done_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                            } else {
+                                self.active_upload
+                                    .as_ref()
+                                    .map(|a| a.progress.clamp(0.0, 1.0))
+                                    .unwrap_or(0.0)
+                            };
+                            let speed_bps = if qp.elapsed_secs >= 1.0 && done_bytes > 0 {
+                                (done_bytes as f64 / qp.elapsed_secs as f64) as u64
+                            } else {
+                                0
+                            };
+                            let eta_text = if speed_bps > 0 && rem_bytes > 0 {
+                                let eta_secs = rem_bytes / speed_bps;
+                                let m = eta_secs / 60;
+                                let s = eta_secs % 60;
+                                if m >= 60 {
+                                    format!("~{}h {}m left", m / 60, m % 60)
+                                } else if m > 0 {
+                                    format!("~{}m {:02}s left", m, s)
+                                } else {
+                                    format!("~{}s left", s)
+                                }
+                            } else {
+                                String::new()
+                            };
+                            let photos_left = qp.total_photos.saturating_sub(qp.uploaded_photos);
+                            let videos_left = qp.total_videos.saturating_sub(qp.uploaded_videos);
+
                             egui::Frame::new()
                                 .fill(BG_NAV_ACTIVE)
                                 .corner_radius(CornerRadius::same(12))
-                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .inner_margin(egui::Margin::symmetric(16, 12))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "Backing up {}  |  Original Quality",
-                                                info.file_name
-                                            ))
-                                            .size(13.0)
-                                            .strong()
-                                            .color(TEXT_NAV_ACTIVE),
+                                            RichText::new("Original Quality Backup Progress")
+                                                .size(13.5)
+                                                .strong()
+                                                .color(TEXT_NAV_ACTIVE),
                                         );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Stop")
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(ACCENT_RED),
+                                                        )
+                                                        .fill(ACCENT_RED_BG)
+                                                        .corner_radius(CornerRadius::same(12))
+                                                        .min_size(Vec2::new(52.0, 22.0)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    self.worker.request_stop_current();
+                                                    self.worker.send(WorkerCommand::StopWatch);
+                                                }
+                                                ui.add_space(10.0);
                                                 ui.label(
                                                     RichText::new(format!(
-                                                        "{} / {}  |  {:.0}s  |  {:.0}%",
-                                                        format_bytes(info.uploaded_bytes),
-                                                        format_bytes(info.total_bytes),
-                                                        info.elapsed_secs,
-                                                        info.progress * 100.0
+                                                        "{:.1}%",
+                                                        overall_ratio * 100.0
                                                     ))
-                                                    .size(12.0)
-                                                    .color(TEXT_PRIMARY),
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
                                                 );
                                             },
                                         );
                                     });
-                                    ui.add_space(5.0);
-                                    let bar =
-                                        ui.allocate_space(Vec2::new(ui.available_width(), 4.0)).1;
+                                    ui.add_space(6.0);
+
+                                    // Overall batch progress bar
+                                    let overall_bar =
+                                        ui.allocate_space(Vec2::new(ui.available_width(), 8.0)).1;
                                     ui.painter().rect_filled(
-                                        bar,
-                                        CornerRadius::same(2),
-                                        Color32::from_rgb(0, 48, 80),
+                                        overall_bar,
+                                        CornerRadius::same(4),
+                                        Color32::from_rgb(0, 40, 68),
                                     );
-                                    let fill = Rect::from_min_size(
-                                        bar.min,
-                                        Vec2::new(bar.width() * info.progress.clamp(0.0, 1.0), 4.0),
+                                    let overall_fill = Rect::from_min_size(
+                                        overall_bar.min,
+                                        Vec2::new(overall_bar.width() * overall_ratio, 8.0),
                                     );
-                                    ui.painter()
-                                        .rect_filled(fill, CornerRadius::same(2), ACCENT_BLUE);
+                                    ui.painter().rect_filled(
+                                        overall_fill,
+                                        CornerRadius::same(4),
+                                        ACCENT_BLUE,
+                                    );
+                                    ui.add_space(7.0);
+
+                                    // Uploaded / Remaining data + speed + ETA row
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Uploaded: {} / {}",
+                                                format_bytes(done_bytes),
+                                                format_bytes(total_bytes)
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "•  Remaining: {}",
+                                                format_bytes(rem_bytes)
+                                            ))
+                                            .size(12.5)
+                                            .color(ACCENT_AMBER),
+                                        );
+                                        if speed_bps > 0 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "•  {}/s",
+                                                    format_bytes(speed_bps)
+                                                ))
+                                                .size(12.0)
+                                                .color(TEXT_NAV_ACTIVE),
+                                            );
+                                        }
+                                        if !eta_text.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("•  {eta_text}"))
+                                                    .size(12.0)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(5.0);
+
+                                    // Photo & Video counts row
+                                    ui.horizontal_wrapped(|ui| {
+                                        status_badge(
+                                            ui,
+                                            &format!(
+                                                "Photos: {}/{} ({} left)",
+                                                qp.uploaded_photos, qp.total_photos, photos_left
+                                            ),
+                                            Color32::from_rgb(0, 52, 86),
+                                            TEXT_NAV_ACTIVE,
+                                        );
+                                        status_badge(
+                                            ui,
+                                            &format!(
+                                                "Videos: {}/{} ({} left)",
+                                                qp.uploaded_videos, qp.total_videos, videos_left
+                                            ),
+                                            Color32::from_rgb(0, 52, 86),
+                                            ACCENT_GREEN,
+                                        );
+                                        if qp.failed_count > 0 {
+                                            status_badge(
+                                                ui,
+                                                &format!("Failed: {}", qp.failed_count),
+                                                ACCENT_RED_BG,
+                                                ACCENT_RED,
+                                            );
+                                        }
+                                        if qp.skipped_count > 0 {
+                                            status_badge(
+                                                ui,
+                                                &format!("Skipped: {}", qp.skipped_count),
+                                                BG_CONTROL,
+                                                TEXT_SECONDARY,
+                                            );
+                                        }
+                                    });
+
+                                    // Current file sub-progress bar
+                                    if let Some(info) = &self.active_upload {
+                                        ui.add_space(7.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("Now: {}", info.file_name))
+                                                    .size(12.0)
+                                                    .color(TEXT_NAV_ACTIVE),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} / {}  •  {:.0}s  •  {:.0}%",
+                                                            format_bytes(info.uploaded_bytes),
+                                                            format_bytes(info.total_bytes),
+                                                            info.elapsed_secs,
+                                                            info.progress * 100.0
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(TEXT_SECONDARY),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+                                        let bar = ui
+                                            .allocate_space(Vec2::new(ui.available_width(), 4.0))
+                                            .1;
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            CornerRadius::same(2),
+                                            Color32::from_rgb(0, 40, 68),
+                                        );
+                                        let fill = Rect::from_min_size(
+                                            bar.min,
+                                            Vec2::new(
+                                                bar.width() * info.progress.clamp(0.0, 1.0),
+                                                4.0,
+                                            ),
+                                        );
+                                        ui.painter().rect_filled(
+                                            fill,
+                                            CornerRadius::same(2),
+                                            ACCENT_GREEN,
+                                        );
+                                    }
                                 });
                             ui.add_space(12.0);
                         }
