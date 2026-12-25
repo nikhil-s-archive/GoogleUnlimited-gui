@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -264,6 +265,7 @@ fun StatusBadge(
 @Composable
 fun ActiveUploadBanner(
     info: ActiveUploadInfo,
+    onCancelClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -294,6 +296,20 @@ fun ActiveUploadBanner(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium
             )
+            if (onCancelClick != null) {
+                Spacer(Modifier.width(4.dp))
+                IconButton(
+                    onClick = onCancelClick,
+                    modifier = Modifier.size(22.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Cancel upload",
+                        tint = TextNavActive,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(3.dp))
         Text(
@@ -347,6 +363,7 @@ fun AccountMenuBottomSheet(
     onManageFolders: () -> Unit,
     onOpenSettings: () -> Unit,
     onBackupNow: () -> Unit,
+    onPickAndUpload: () -> Unit,
     onOpenGooglePhotosWeb: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -449,6 +466,12 @@ fun AccountMenuBottomSheet(
 
             Spacer(Modifier.height(12.dp))
 
+            SheetActionRow(
+                icon = Icons.Filled.AddPhotoAlternate,
+                title = "Pick & upload photos/videos",
+                subtitle = "Upload only selected items in Original Quality",
+                onClick = { onDismiss(); onPickAndUpload() }
+            )
             SheetActionRow(
                 icon = Icons.Filled.Backup,
                 title = if (isBackupRunning) "Stop backup" else "Back up selected folders now",

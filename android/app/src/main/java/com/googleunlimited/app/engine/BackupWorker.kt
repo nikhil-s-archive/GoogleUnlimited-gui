@@ -27,11 +27,14 @@ import com.googleunlimited.app.data.MediaScanner
 import com.googleunlimited.app.data.SettingsRepository
 import com.googleunlimited.app.model.ActiveUploadInfo
 import com.googleunlimited.app.model.AppSettings
+import com.googleunlimited.app.model.LocalMediaItem
 import com.googleunlimited.app.model.SessionCounts
 import com.googleunlimited.app.model.UploadOptions
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -83,9 +86,11 @@ class BackupWorker(
         val enabledFolders = settings.enabledFolders()
         val force = inputData.getBoolean(KEY_FORCE, false)
         val retriesOnly = inputData.getBoolean(KEY_RETRIES_ONLY, false)
+        val selectedOnly = inputData.getBoolean(KEY_SELECTED_ONLY, false)
+        val albumOverride = inputData.getString(KEY_ALBUM_OVERRIDE)?.trim().orEmpty()
         val fromContentTrigger = inputData.getBoolean(KEY_FROM_CONTENT_TRIGGER, false)
 
-        if (!settings.hasBackupSource()) {
+        if (!selectedOnly && !settings.hasBackupSource()) {
             BackupRuntimeState.setStatus("Idle — enable All Media or select folders")
             return Result.success()
         }
@@ -94,7 +99,7 @@ class BackupWorker(
             val msg = "gotohp engine (libgotohp.so) is not bundled yet. Run android/scripts/build_gotohp_android.sh."
             db.writeLog("WARN", msg)
             BackupRuntimeState.setStatus("Engine binary missing")
-            if (settings.autoStartWatch && settings.realtimeContentTrigger) {
+            if (!selectedOnly && settings.autoStartWatch && settings.realtimeContentTrigger) {
                 scheduleContentUriObserver(applicationContext, settings)
             }
             return Result.success()
@@ -104,13 +109,13 @@ class BackupWorker(
 
         BackupRuntimeState.stopRequested.set(false)
         BackupRuntimeState.setRunning(true)
-        val scanLabel = if (settings.backupAllMedia) {
-            "all photos & videos"
-        } else {
-            "${enabledFolders.size} selected folder(s)"
+        val scanLabel = when {
+            selectedOnly -> "selected items"
+            settings.backupAllMedia -> "all photos & videos"
+            else -> "${enabledFolders.size} selected folder(s)"
         }
-        setForeground(createForegroundInfo("Scanning $scanLabel..."))
-        BackupRuntimeState.setStatus("Scanning $scanLabel...")
+        setForeground(createForegroundInfo("Preparing $scanLabel..."))
+        BackupRuntimeState.setStatus("Preparing $scanLabel...")
 
         var uploaded = 0L
         var failed = 0L
@@ -123,22 +128,30 @@ class BackupWorker(
                 emptySet()
             }
 
-            val scanned = if (settings.backupAllMedia) {
-                scanner.scanAllDeviceMedia(
-                    minFileSizeBytes = settings.minFileSizeBytes,
-                    excludePattern = settings.excludePattern
-                )
+            val items = if (selectedOnly) {
+                readAndClearSelectedQueue(applicationContext)
             } else {
-                scanner.scanSelectedFolders(
-                    folders = enabledFolders,
-                    minFileSizeBytes = settings.minFileSizeBytes,
-                    excludePattern = settings.excludePattern
-                )
+                val scanned = if (settings.backupAllMedia) {
+                    scanner.scanAllDeviceMedia(
+                        minFileSizeBytes = settings.minFileSizeBytes,
+                        excludePattern = settings.excludePattern
+                    )
+                } else {
+                    scanner.scanSelectedFolders(
+                        folders = enabledFolders,
+                        minFileSizeBytes = settings.minFileSizeBytes,
+                        excludePattern = settings.excludePattern
+                    )
+                }
+                if (retriesOnly) scanned.filter { it.path in retryPaths } else scanned
             }
-            val items = if (retriesOnly) scanned.filter { it.path in retryPaths } else scanned
 
             BackupRuntimeState.setQueueCount(items.size)
-            val triggerTag = if (fromContentTrigger) " [auto-detected new media]" else ""
+            val triggerTag = when {
+                selectedOnly -> " [manual selection]"
+                fromContentTrigger -> " [auto-detected new media]"
+                else -> ""
+            }
             db.writeLog(
                 "INFO",
                 "Backup started$triggerTag: ${items.size} candidate(s) from $scanLabel (Original Quality)."
@@ -161,7 +174,9 @@ class BackupWorker(
                 }
 
                 val ownerFolder = enabledFolders.firstOrNull { it.path == item.folderPath }
-                val album = ownerFolder?.album?.trim().orEmpty().ifBlank { settings.defaultAlbum.trim() }
+                val album = albumOverride
+                    .ifBlank { ownerFolder?.album?.trim().orEmpty() }
+                    .ifBlank { settings.defaultAlbum.trim() }
                 val opts = UploadOptions(
                     album = album.ifBlank { null },
                     account = settings.activeAccount.trim().ifBlank { credStore.getActiveAccount()?.email },
@@ -303,12 +318,76 @@ class BackupWorker(
 
     companion object {
         const val WORK_NAME_ONE_TIME = "gu_backup_once"
+        const val WORK_NAME_SELECTED = "gu_backup_selected"
         const val WORK_NAME_PERIODIC = "gu_backup_periodic"
         const val WORK_NAME_CONTENT_TRIGGER = "gu_backup_content_trigger"
         const val KEY_FORCE = "force"
         const val KEY_RETRIES_ONLY = "retries_only"
+        const val KEY_SELECTED_ONLY = "selected_only"
+        const val KEY_ALBUM_OVERRIDE = "album_override"
         const val KEY_FROM_CONTENT_TRIGGER = "from_content_trigger"
+        private const val SELECTED_QUEUE_FILE = "selected_upload_queue.json"
         private const val NOTIF_ID = 4201
+        private val queueJson = Json { ignoreUnknownKeys = true }
+
+        private fun selectedQueueFile(context: Context): File =
+            File(context.applicationContext.filesDir, SELECTED_QUEUE_FILE)
+
+        private fun writeSelectedQueue(context: Context, items: List<LocalMediaItem>) {
+            runCatching {
+                selectedQueueFile(context).writeText(queueJson.encodeToString(items))
+            }
+        }
+
+        private fun readAndClearSelectedQueue(context: Context): List<LocalMediaItem> {
+            val file = selectedQueueFile(context)
+            if (!file.isFile) return emptyList()
+            return try {
+                val raw = file.readText()
+                queueJson.decodeFromString<List<LocalMediaItem>>(raw)
+            } catch (_: Exception) {
+                emptyList()
+            } finally {
+                runCatching { file.delete() }
+            }
+        }
+
+        /**
+         * Uploads ONLY the specified photos/videos in Original Quality, even when
+         * auto-backup is turned OFF. Stages items to a private JSON file so large
+         * multi-select batches (100s+ of files) never hit WorkManager's 10KB Data limit.
+         */
+        fun enqueueSelectedItems(
+            context: Context,
+            items: List<LocalMediaItem>,
+            albumOverride: String? = null,
+            force: Boolean = false,
+            allowMetered: Boolean = true
+        ) {
+            if (items.isEmpty()) return
+            writeSelectedQueue(context, items)
+
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(if (allowMetered) NetworkType.CONNECTED else NetworkType.UNMETERED)
+                .build()
+
+            val data = workDataOf(
+                KEY_SELECTED_ONLY to true,
+                KEY_FORCE to force,
+                KEY_ALBUM_OVERRIDE to (albumOverride?.trim().orEmpty())
+            )
+
+            val request = OneTimeWorkRequestBuilder<BackupWorker>()
+                .setConstraints(constraints)
+                .setInputData(data)
+                .build()
+
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                WORK_NAME_SELECTED,
+                ExistingWorkPolicy.REPLACE,
+                request
+            )
+        }
 
         /**
          * Single entry point used on app startup, boot completed, app upgrade,
@@ -411,6 +490,7 @@ class BackupWorker(
         fun stopAll(context: Context) {
             BackupRuntimeState.stopRequested.set(true)
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME_ONE_TIME)
+            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME_SELECTED)
             BackupRuntimeState.setRunning(false)
             BackupRuntimeState.setActiveUpload(null)
             BackupRuntimeState.setStatus("Stopped")

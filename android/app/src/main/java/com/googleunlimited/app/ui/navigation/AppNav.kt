@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -157,6 +158,20 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
         }
     }
 
+    val mediaPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            viewModel.uploadPickedUris(uris)
+        }
+    }
+
+    val launchMediaPicker = {
+        mediaPickerLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+        )
+    }
+
     LaunchedEffect(state.toastMessage) {
         val toast = state.toastMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(toast.second)
@@ -282,7 +297,10 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = BgChrome),
                     navigationIcon = {
-                        IconButton(onClick = { overlay = OverlayRoute.None }) {
+                        IconButton(onClick = {
+                            viewModel.clearSelection()
+                            overlay = OverlayRoute.None
+                        }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextPrimary)
                         }
                     },
@@ -294,11 +312,25 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                     allItems = detailItems,
                     gridColumns = state.gridColumns,
                     activeUpload = state.activeUpload,
-                    hasSelectedFolders = state.settings.hasBackupSource(),
+                    autoBackupEnabled = state.settings.autoStartWatch,
+                    statusFilter = state.statusFilter,
+                    sortOrder = state.sortOrder,
+                    selectedPaths = state.selectedPaths,
                     isScanning = state.isScanningLocal,
                     onGridColumnsChange = viewModel::setGridColumns,
+                    onStatusFilterChange = viewModel::setStatusFilter,
+                    onSortOrderChange = viewModel::setSortOrder,
+                    onToggleAutoBackup = viewModel::setAutoBackupEnabled,
                     onItemClick = { idx -> overlay = OverlayRoute.Lightbox(detailItems, idx) },
-                    onAddFolderClick = { overlay = OverlayRoute.ManageFolders },
+                    onToggleSelectItem = viewModel::toggleItemSelection,
+                    onToggleSelectGroup = viewModel::toggleGroupSelection,
+                    onSelectAll = viewModel::selectAllItems,
+                    onSelectNotBackedUp = viewModel::selectNotBackedUp,
+                    onClearSelection = viewModel::clearSelection,
+                    onUploadSelected = { album -> viewModel.uploadSelectedItems(detailItems, album) },
+                    onPickAndUploadClick = launchMediaPicker,
+                    onCancelActiveUpload = viewModel::toggleBackup,
+                    onShowMessage = { viewModel.showToast(it) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -311,7 +343,7 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                     items = current.items,
                     initialIndex = current.initialIndex,
                     onBack = { overlay = OverlayRoute.None },
-                    onBackupNow = { viewModel.startBackupNow(force = false) },
+                    onUploadItem = { item, album -> viewModel.uploadSingleItem(item, album) },
                     onShowMessage = { viewModel.showToast(it) }
                 )
             }
@@ -434,11 +466,25 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                         allItems = state.galleryItems,
                         gridColumns = state.gridColumns,
                         activeUpload = state.activeUpload,
-                        hasSelectedFolders = state.settings.hasBackupSource(),
+                        autoBackupEnabled = state.settings.autoStartWatch,
+                        statusFilter = state.statusFilter,
+                        sortOrder = state.sortOrder,
+                        selectedPaths = state.selectedPaths,
                         isScanning = state.isScanningLocal,
                         onGridColumnsChange = viewModel::setGridColumns,
+                        onStatusFilterChange = viewModel::setStatusFilter,
+                        onSortOrderChange = viewModel::setSortOrder,
+                        onToggleAutoBackup = viewModel::setAutoBackupEnabled,
                         onItemClick = { idx -> overlay = OverlayRoute.Lightbox(state.galleryItems, idx) },
-                        onAddFolderClick = { overlay = OverlayRoute.ManageFolders }
+                        onToggleSelectItem = viewModel::toggleItemSelection,
+                        onToggleSelectGroup = viewModel::toggleGroupSelection,
+                        onSelectAll = viewModel::selectAllItems,
+                        onSelectNotBackedUp = viewModel::selectNotBackedUp,
+                        onClearSelection = viewModel::clearSelection,
+                        onUploadSelected = { album -> viewModel.uploadSelectedItems(state.galleryItems, album) },
+                        onPickAndUploadClick = launchMediaPicker,
+                        onCancelActiveUpload = viewModel::toggleBackup,
+                        onShowMessage = { viewModel.showToast(it) }
                     )
                 }
 
@@ -509,6 +555,7 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
             onManageFolders = { overlay = OverlayRoute.ManageFolders },
             onOpenSettings = { overlay = OverlayRoute.Settings },
             onBackupNow = viewModel::toggleBackup,
+            onPickAndUpload = launchMediaPicker,
             onOpenGooglePhotosWeb = {
                 runCatching {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://photos.google.com/")))

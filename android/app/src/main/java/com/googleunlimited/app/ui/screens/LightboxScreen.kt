@@ -79,7 +79,7 @@ fun LightboxScreen(
     items: List<GalleryItem>,
     initialIndex: Int,
     onBack: () -> Unit,
-    onBackupNow: () -> Unit,
+    onUploadItem: (GalleryItem, String?) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     if (items.isEmpty()) {
@@ -251,7 +251,7 @@ fun LightboxScreen(
                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                 }
             } else {
-                LightboxAction(Icons.Filled.CloudUpload, "Back up") { onBackupNow() }
+                LightboxAction(Icons.Filled.CloudUpload, "Upload") { onUploadItem(currentItem, null) }
             }
             LightboxAction(Icons.Filled.Info, "Info") { showInfo = true }
         }
@@ -309,13 +309,13 @@ fun LightboxScreen(
                     Button(
                         onClick = {
                             showInfo = false
-                            onBackupNow()
+                            onUploadItem(currentItem, null)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = AccentBlueSolid),
                         shape = RoundedCornerShape(22.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Back up selected folders now", color = Color.White)
+                        Text("Upload this item now (Original Quality)", color = Color.White)
                     }
                 }
             }

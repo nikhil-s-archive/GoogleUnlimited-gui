@@ -91,6 +91,7 @@ data class DbStats(
     val logCount: Long = 0L
 )
 
+@Serializable
 data class LocalMediaItem(
     val path: String,
     val contentUri: String,
@@ -102,6 +103,20 @@ data class LocalMediaItem(
     val mimeType: String = "",
     val durationMs: Long = 0L
 )
+
+enum class MediaStatusFilter(val label: String) {
+    ALL("All"),
+    NOT_BACKED_UP("Not backed up"),
+    BACKED_UP("Backed up"),
+    PHOTOS_ONLY("Photos"),
+    VIDEOS_ONLY("Videos")
+}
+
+enum class MediaSortOrder(val label: String) {
+    NEWEST("Newest"),
+    OLDEST("Oldest"),
+    LARGEST("Largest")
+}
 
 data class GalleryItem(
     val path: String,

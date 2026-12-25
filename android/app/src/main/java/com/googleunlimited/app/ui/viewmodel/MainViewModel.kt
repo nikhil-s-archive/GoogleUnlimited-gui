@@ -3,6 +3,7 @@ package com.googleunlimited.app.ui.viewmodel
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.googleunlimited.app.data.CollectionFilter
@@ -10,6 +11,7 @@ import com.googleunlimited.app.data.CredentialStore
 import com.googleunlimited.app.data.DeviceBucket
 import com.googleunlimited.app.data.GPhotosDatabase
 import com.googleunlimited.app.data.GalleryBuilder
+import com.googleunlimited.app.data.MediaConstants
 import com.googleunlimited.app.data.MediaScanner
 import com.googleunlimited.app.data.SettingsRepository
 import com.googleunlimited.app.engine.BackupRuntimeState
@@ -25,6 +27,8 @@ import com.googleunlimited.app.model.GalleryItem
 import com.googleunlimited.app.model.LocalMediaItem
 import com.googleunlimited.app.model.LogFilter
 import com.googleunlimited.app.model.LogRecord
+import com.googleunlimited.app.model.MediaSortOrder
+import com.googleunlimited.app.model.MediaStatusFilter
 import com.googleunlimited.app.model.RetryRecord
 import com.googleunlimited.app.model.SelectedFolder
 import com.googleunlimited.app.model.SessionCounts
@@ -49,6 +53,9 @@ data class MainUiState(
     val logFilter: LogFilter = LogFilter.ALL,
     val searchQuery: String = "",
     val activeFilter: CollectionFilter = CollectionFilter.All,
+    val statusFilter: MediaStatusFilter = MediaStatusFilter.ALL,
+    val sortOrder: MediaSortOrder = MediaSortOrder.NEWEST,
+    val selectedPaths: Set<String> = emptySet(),
     val gridColumns: Int = 3,
     val galleryItems: List<GalleryItem> = emptyList(),
     val galleryGroups: List<GalleryGroup> = emptyList(),
@@ -68,6 +75,9 @@ data class MainUiState(
 ) {
     val activeAccount: AccountInfo?
         get() = accounts.firstOrNull { it.active } ?: accounts.firstOrNull()
+
+    val isSelectionMode: Boolean
+        get() = selectedPaths.isNotEmpty()
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -159,14 +169,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val retries = runCatching { db.listPendingRetries() }.getOrDefault(emptyList())
             val logs = runCatching { db.recentLogs(200, filter) }.getOrDefault(emptyList())
             _state.update { prev ->
-                val items = GalleryBuilder.buildItems(uploads, prev.localFiles, prev.activeFilter, prev.searchQuery)
+                val items = GalleryBuilder.buildItems(
+                    uploads,
+                    prev.localFiles,
+                    prev.activeFilter,
+                    prev.searchQuery,
+                    prev.statusFilter,
+                    prev.sortOrder
+                )
                 prev.copy(
                     stats = stats,
                     uploads = uploads,
                     retries = retries,
                     logs = logs,
                     galleryItems = items,
-                    galleryGroups = GalleryBuilder.groupByDate(items)
+                    galleryGroups = GalleryBuilder.groupByDate(items, prev.sortOrder)
                 )
             }
         }
@@ -188,21 +205,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun scanLocalMedia() {
         if (_state.value.isScanningLocal) return
         val settings = _state.value.settings
-        if (!settings.hasBackupSource()) {
-            _state.update { prev ->
-                val items = GalleryBuilder.buildItems(prev.uploads, emptyList(), prev.activeFilter, prev.searchQuery)
-                prev.copy(
-                    localFiles = emptyList(),
-                    folderStats = emptyMap(),
-                    galleryItems = items,
-                    galleryGroups = GalleryBuilder.groupByDate(items)
-                )
-            }
-            return
-        }
+        val shouldBrowseAll = settings.backupAllMedia || settings.selectedFolders.isEmpty()
         _state.update { it.copy(isScanningLocal = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            val local = if (settings.backupAllMedia) {
+            val local = if (shouldBrowseAll) {
                 scanner.scanAllDeviceMedia(
                     minFileSizeBytes = settings.minFileSizeBytes,
                     excludePattern = settings.excludePattern
@@ -221,13 +227,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             _state.update { prev ->
-                val items = GalleryBuilder.buildItems(prev.uploads, local, prev.activeFilter, prev.searchQuery)
+                val items = GalleryBuilder.buildItems(
+                    prev.uploads,
+                    local,
+                    prev.activeFilter,
+                    prev.searchQuery,
+                    prev.statusFilter,
+                    prev.sortOrder
+                )
                 prev.copy(
                     isScanningLocal = false,
                     localFiles = local,
                     folderStats = statsMap,
                     galleryItems = items,
-                    galleryGroups = GalleryBuilder.groupByDate(items)
+                    galleryGroups = GalleryBuilder.groupByDate(items, prev.sortOrder)
                 )
             }
         }
@@ -243,32 +256,207 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun itemsForFilter(filter: CollectionFilter, query: String = ""): List<GalleryItem> {
         val s = _state.value
-        return GalleryBuilder.buildItems(s.uploads, s.localFiles, filter, query)
+        return GalleryBuilder.buildItems(s.uploads, s.localFiles, filter, query, s.statusFilter, s.sortOrder)
     }
 
     fun groupsForFilter(filter: CollectionFilter, query: String = ""): List<GalleryGroup> {
-        return GalleryBuilder.groupByDate(itemsForFilter(filter, query))
+        val s = _state.value
+        return GalleryBuilder.groupByDate(itemsForFilter(filter, query), s.sortOrder)
     }
 
     fun setSearchQuery(query: String) {
         _state.update { prev ->
-            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, query)
+            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, query, prev.statusFilter, prev.sortOrder)
             prev.copy(
                 searchQuery = query,
                 galleryItems = items,
-                galleryGroups = GalleryBuilder.groupByDate(items)
+                galleryGroups = GalleryBuilder.groupByDate(items, prev.sortOrder)
             )
         }
     }
 
     fun setActiveFilter(filter: CollectionFilter) {
         _state.update { prev ->
-            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, filter, prev.searchQuery)
+            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, filter, prev.searchQuery, prev.statusFilter, prev.sortOrder)
             prev.copy(
                 activeFilter = filter,
                 galleryItems = items,
-                galleryGroups = GalleryBuilder.groupByDate(items)
+                galleryGroups = GalleryBuilder.groupByDate(items, prev.sortOrder)
             )
+        }
+    }
+
+    fun setStatusFilter(statusFilter: MediaStatusFilter) {
+        _state.update { prev ->
+            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, statusFilter, prev.sortOrder)
+            prev.copy(
+                statusFilter = statusFilter,
+                galleryItems = items,
+                galleryGroups = GalleryBuilder.groupByDate(items, prev.sortOrder)
+            )
+        }
+    }
+
+    fun setSortOrder(sortOrder: MediaSortOrder) {
+        _state.update { prev ->
+            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, prev.statusFilter, sortOrder)
+            prev.copy(
+                sortOrder = sortOrder,
+                galleryItems = items,
+                galleryGroups = GalleryBuilder.groupByDate(items, sortOrder)
+            )
+        }
+    }
+
+    fun toggleItemSelection(path: String) {
+        _state.update { prev ->
+            val next = if (path in prev.selectedPaths) prev.selectedPaths - path else prev.selectedPaths + path
+            prev.copy(selectedPaths = next)
+        }
+    }
+
+    fun toggleGroupSelection(items: List<GalleryItem>) {
+        val groupPaths = items.map { it.path }.toSet()
+        _state.update { prev ->
+            val allSelected = groupPaths.isNotEmpty() && groupPaths.all { it in prev.selectedPaths }
+            val next = if (allSelected) prev.selectedPaths - groupPaths else prev.selectedPaths + groupPaths
+            prev.copy(selectedPaths = next)
+        }
+    }
+
+    fun selectAllItems(items: List<GalleryItem>) {
+        _state.update { it.copy(selectedPaths = items.map { item -> item.path }.toSet()) }
+    }
+
+    fun selectNotBackedUp(items: List<GalleryItem>) {
+        val unbacked = items.filterNot { it.uploaded }.map { it.path }.toSet()
+        if (unbacked.isEmpty()) {
+            showToast("All items here are already backed up!")
+            return
+        }
+        _state.update { it.copy(selectedPaths = unbacked) }
+    }
+
+    fun clearSelection() {
+        _state.update { it.copy(selectedPaths = emptySet()) }
+    }
+
+    fun setAutoBackupEnabled(enabled: Boolean) {
+        val updated = _state.value.settings.copy(autoStartWatch = enabled)
+        updateSettings(updated)
+        showToast(if (enabled) "Auto-backup turned ON" else "Auto-backup turned OFF (manual upload mode)")
+    }
+
+    fun uploadSelectedItems(
+        sourceItems: List<GalleryItem>,
+        albumOverride: String? = null,
+        force: Boolean = false
+    ) {
+        val chosenPaths = _state.value.selectedPaths
+        val toUpload = sourceItems.filter { it.path in chosenPaths }
+        if (toUpload.isEmpty()) {
+            showToast("Select at least one photo or video", isError = true)
+            return
+        }
+        val localItems = toUpload.map { item ->
+            LocalMediaItem(
+                path = item.path,
+                contentUri = item.contentUri,
+                fileName = item.fileName,
+                fileSize = item.fileSize,
+                modifiedAt = item.dateTime,
+                folderPath = item.folderPath,
+                folderName = item.folderName,
+                mimeType = item.mimeType,
+                durationMs = item.durationMs
+            )
+        }
+        BackupWorker.enqueueSelectedItems(
+            context = getApplication(),
+            items = localItems,
+            albumOverride = albumOverride,
+            force = force,
+            allowMetered = true
+        )
+        clearSelection()
+        val albumNote = albumOverride?.trim()?.takeIf { it.isNotEmpty() }?.let { " to \"$it\"" }.orEmpty()
+        showToast("Uploading ${localItems.size} selected item(s)$albumNote (Original Quality)")
+    }
+
+    fun uploadSingleItem(item: GalleryItem, albumOverride: String? = null, force: Boolean = false) {
+        val localItem = LocalMediaItem(
+            path = item.path,
+            contentUri = item.contentUri,
+            fileName = item.fileName,
+            fileSize = item.fileSize,
+            modifiedAt = item.dateTime,
+            folderPath = item.folderPath,
+            folderName = item.folderName,
+            mimeType = item.mimeType,
+            durationMs = item.durationMs
+        )
+        BackupWorker.enqueueSelectedItems(
+            context = getApplication(),
+            items = listOf(localItem),
+            albumOverride = albumOverride,
+            force = force,
+            allowMetered = true
+        )
+        val albumNote = albumOverride?.trim()?.takeIf { it.isNotEmpty() }?.let { " to \"$it\"" }.orEmpty()
+        showToast("Uploading ${item.fileName}$albumNote (Original Quality)")
+    }
+
+    /**
+     * Resolves URIs picked from Android's native multi-media Photo Picker
+     * (`PickMultipleVisualMedia`) and uploads ONLY those exact files immediately.
+     */
+    fun uploadPickedUris(uris: List<Uri>, albumOverride: String? = null) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolver = getApplication<Application>().contentResolver
+            val resolved = uris.mapNotNull { uri ->
+                var name = ""
+                var size = 0L
+                val mime = resolver.getType(uri).orEmpty()
+                runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (nameIdx >= 0) name = c.getString(nameIdx).orEmpty()
+                            if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+                        }
+                    }
+                }
+                if (name.isBlank()) {
+                    val ext = if (mime.startsWith("video/")) "mp4" else "jpg"
+                    name = "picked_${System.currentTimeMillis()}.$ext"
+                }
+                LocalMediaItem(
+                    path = uri.toString(),
+                    contentUri = uri.toString(),
+                    fileName = name,
+                    fileSize = size.coerceAtLeast(1L),
+                    modifiedAt = MediaConstants.formatDbTimestamp(System.currentTimeMillis()),
+                    folderPath = "Picked",
+                    folderName = "Picked",
+                    mimeType = mime
+                )
+            }
+            withContext(Dispatchers.Main) {
+                if (resolved.isNotEmpty()) {
+                    BackupWorker.enqueueSelectedItems(
+                        context = getApplication(),
+                        items = resolved,
+                        albumOverride = albumOverride,
+                        force = false,
+                        allowMetered = true
+                    )
+                    showToast("Uploading ${resolved.size} picked item(s) (Original Quality)")
+                } else {
+                    showToast("Could not read selected media", isError = true)
+                }
+            }
         }
     }
 

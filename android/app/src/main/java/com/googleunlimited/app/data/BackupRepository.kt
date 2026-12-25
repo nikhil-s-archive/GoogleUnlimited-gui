@@ -3,6 +3,8 @@ package com.googleunlimited.app.data
 import com.googleunlimited.app.model.GalleryGroup
 import com.googleunlimited.app.model.GalleryItem
 import com.googleunlimited.app.model.LocalMediaItem
+import com.googleunlimited.app.model.MediaSortOrder
+import com.googleunlimited.app.model.MediaStatusFilter
 import com.googleunlimited.app.model.UploadRecord
 
 sealed interface CollectionFilter {
@@ -20,7 +22,9 @@ object GalleryBuilder {
         uploads: List<UploadRecord>,
         localFiles: List<LocalMediaItem>,
         filter: CollectionFilter,
-        query: String
+        query: String,
+        statusFilter: MediaStatusFilter = MediaStatusFilter.ALL,
+        sortOrder: MediaSortOrder = MediaSortOrder.NEWEST
     ): List<GalleryItem> {
         val q = query.trim().lowercase()
         val uploadedPaths = HashSet<String>(uploads.size * 2)
@@ -85,19 +89,45 @@ object GalleryBuilder {
                 }
             }
             if (!inView) return@filter false
+            val matchesStatus = when (statusFilter) {
+                MediaStatusFilter.ALL -> true
+                MediaStatusFilter.NOT_BACKED_UP -> !item.uploaded
+                MediaStatusFilter.BACKED_UP -> item.uploaded
+                MediaStatusFilter.PHOTOS_ONLY -> !MediaConstants.isVideo(item.fileName) && !item.mimeType.startsWith("video/")
+                MediaStatusFilter.VIDEOS_ONLY -> MediaConstants.isVideo(item.fileName) || item.mimeType.startsWith("video/")
+            }
+            if (!matchesStatus) return@filter false
             if (q.isEmpty()) return@filter true
             item.fileName.lowercase().contains(q) ||
                 item.path.lowercase().contains(q) ||
                 item.dateTime.lowercase().contains(q) ||
                 item.mediaKey.lowercase().contains(q) ||
                 item.folderName.lowercase().contains(q)
-        }.sortedByDescending { it.dateTime }
+        }
 
-        return if (filter == CollectionFilter.RecentlyAdded) filtered.take(80) else filtered
+        val sorted = when (sortOrder) {
+            MediaSortOrder.NEWEST -> filtered.sortedByDescending { it.dateTime }
+            MediaSortOrder.OLDEST -> filtered.sortedBy { it.dateTime }
+            MediaSortOrder.LARGEST -> filtered.sortedByDescending { it.fileSize }
+        }
+
+        return if (filter == CollectionFilter.RecentlyAdded) sorted.take(80) else sorted
     }
 
-    fun groupByDate(items: List<GalleryItem>): List<GalleryGroup> {
-        val grouped = sortedMapOf<String, MutableList<GalleryItem>>(compareByDescending { it })
+    fun groupByDate(
+        items: List<GalleryItem>,
+        sortOrder: MediaSortOrder = MediaSortOrder.NEWEST
+    ): List<GalleryGroup> {
+        if (sortOrder == MediaSortOrder.LARGEST) {
+            if (items.isEmpty()) return emptyList()
+            return listOf(GalleryGroup(dateKey = "largest", heading = "Largest files first", items = items))
+        }
+        val comparator: Comparator<String> = if (sortOrder == MediaSortOrder.OLDEST) {
+            compareBy { it }
+        } else {
+            compareByDescending { it }
+        }
+        val grouped = sortedMapOf<String, MutableList<GalleryItem>>(comparator)
         for (item in items) {
             val dateKey = item.dateTime.split(' ').firstOrNull().orEmpty().ifBlank { "Unknown" }
             grouped.getOrPut(dateKey) { mutableListOf() }.add(item)
