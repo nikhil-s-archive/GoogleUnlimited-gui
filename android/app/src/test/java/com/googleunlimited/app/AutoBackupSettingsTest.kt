@@ -65,5 +65,15 @@ class AutoBackupSettingsTest {
 
         val oldest = GalleryBuilder.buildItems(uploads, locals, CollectionFilter.All, "", MediaStatusFilter.ALL, MediaSortOrder.OLDEST)
         assertEquals("a.jpg", oldest[0].fileName)
+
+        val skippedSet = setOf("/p/c.jpg")
+        val skippedOnly = GalleryBuilder.buildItems(uploads, locals, CollectionFilter.All, "", MediaStatusFilter.SKIPPED, MediaSortOrder.NEWEST, skippedSet)
+        assertEquals(1, skippedOnly.size)
+        assertEquals("c.jpg", skippedOnly[0].fileName)
+        assertTrue(skippedOnly[0].skipped)
+
+        val unbackedExcludingSkipped = GalleryBuilder.buildItems(uploads, locals, CollectionFilter.All, "", MediaStatusFilter.NOT_BACKED_UP, MediaSortOrder.NEWEST, skippedSet)
+        assertEquals(1, unbackedExcludingSkipped.size)
+        assertEquals("b.mp4", unbackedExcludingSkipped[0].fileName)
     }
 }

@@ -18,8 +18,15 @@ use std::time::{Duration, Instant};
 pub enum WorkerCommand {
     StartWatch(AppSettings),
     StopWatch,
+    SkipCurrent,
     ScanNow {
         settings: AppSettings,
+        force: bool,
+    },
+    UploadSelected {
+        settings: AppSettings,
+        paths: Vec<PathBuf>,
+        album: String,
         force: bool,
     },
     RetryFailed(AppSettings),
@@ -71,6 +78,8 @@ pub struct WorkerHandle {
     pub tx: Sender<WorkerCommand>,
     pub rx: Receiver<WorkerEvent>,
     stop_flag: Arc<AtomicBool>,
+    skip_flag: Arc<AtomicBool>,
+    current_stop_flag: Arc<AtomicBool>,
     _join: Option<JoinHandle<()>>,
 }
 
@@ -79,22 +88,34 @@ impl WorkerHandle {
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let (evt_tx, evt_rx) = unbounded::<WorkerEvent>();
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let skip_flag = Arc::new(AtomicBool::new(false));
+        let current_stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let skip_clone = Arc::clone(&skip_flag);
+        let cur_clone = Arc::clone(&current_stop_flag);
 
         let join = thread::spawn(move || {
-            worker_loop(paths, cmd_rx, evt_tx, stop_clone);
+            worker_loop(paths, cmd_rx, evt_tx, stop_clone, skip_clone, cur_clone);
         });
 
         Self {
             tx: cmd_tx,
             rx: evt_rx,
             stop_flag,
+            skip_flag,
+            current_stop_flag,
             _join: Some(join),
         }
     }
 
     pub fn request_stop_current(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.current_stop_flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn request_skip_current(&self) {
+        self.skip_flag.store(true, Ordering::Relaxed);
+        self.current_stop_flag.store(true, Ordering::Relaxed);
     }
 
     pub fn send(&self, cmd: WorkerCommand) {
@@ -106,6 +127,7 @@ struct QueuedItem {
     path: PathBuf,
     album: String,
     force: bool,
+    explicit: bool,
     size: u64,
     is_video: bool,
 }
@@ -128,6 +150,8 @@ fn worker_loop(
     cmd_rx: Receiver<WorkerCommand>,
     evt_tx: Sender<WorkerEvent>,
     stop_flag: Arc<AtomicBool>,
+    skip_flag: Arc<AtomicBool>,
+    current_stop_flag: Arc<AtomicBool>,
 ) {
     let mut watching = false;
     let mut current_settings = paths.load_settings();
@@ -195,6 +219,8 @@ fn worker_loop(
                 }
                 WorkerCommand::StopWatch => {
                     stop_flag.store(true, Ordering::Relaxed);
+                    skip_flag.store(false, Ordering::Relaxed);
+                    current_stop_flag.store(true, Ordering::Relaxed);
                     watching = false;
                     _watcher = None;
                     queue.clear();
@@ -207,6 +233,71 @@ fn worker_loop(
                     let _ = evt_tx.send(WorkerEvent::StatusText("Stopped".to_string()));
                     log_db_opt(&mut db_conn, &paths, "INFO", "Watcher stopped by user.");
                     let _ = evt_tx.send(WorkerEvent::DataUpdated);
+                }
+                WorkerCommand::SkipCurrent => {
+                    skip_flag.store(true, Ordering::Relaxed);
+                    current_stop_flag.store(true, Ordering::Relaxed);
+                }
+                WorkerCommand::UploadSelected {
+                    settings,
+                    paths: selected_paths,
+                    album,
+                    force,
+                } => {
+                    current_settings = settings;
+                    stop_flag.store(false, Ordering::Relaxed);
+                    skip_flag.store(false, Ordering::Relaxed);
+                    current_stop_flag.store(false, Ordering::Relaxed);
+                    let was_empty = queue.is_empty() && batch_started.is_none();
+                    let mut added = 0usize;
+                    let album_clean = album.trim().to_string();
+                    for p in selected_paths {
+                        let Some(size) =
+                            is_eligible_media(&p, current_settings.min_file_size_bytes)
+                        else {
+                            continue;
+                        };
+                        let is_video = is_video_extension(&p.to_string_lossy());
+                        let use_album = if !album_clean.is_empty() {
+                            album_clean.clone()
+                        } else {
+                            current_settings.default_album.trim().to_string()
+                        };
+                        if push_unique(
+                            &mut queue,
+                            QueuedItem {
+                                path: p,
+                                album: use_album,
+                                force,
+                                explicit: true,
+                                size,
+                                is_video,
+                            },
+                        ) {
+                            if was_empty && added == 0 {
+                                progress = QueueProgress::default();
+                                batch_started = Some(Instant::now());
+                            }
+                            progress.total_bytes = progress.total_bytes.saturating_add(size);
+                            if is_video {
+                                progress.total_videos += 1;
+                            } else {
+                                progress.total_photos += 1;
+                            }
+                            added += 1;
+                        }
+                    }
+                    let _ = evt_tx.send(WorkerEvent::QueueCount(queue.len()));
+                    emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
+                    if added > 0 {
+                        let _ = evt_tx.send(WorkerEvent::StatusText(format!(
+                            "Queued {added} selected item(s) for upload"
+                        )));
+                        let _ = evt_tx.send(WorkerEvent::Toast {
+                            is_error: false,
+                            message: format!("Uploading {added} selected item(s) (Original Quality)"),
+                        });
+                    }
                 }
                 WorkerCommand::ScanNow { settings, force } => {
                     current_settings = settings;
@@ -291,6 +382,7 @@ fn worker_loop(
                                         path: p,
                                         album,
                                         force: false,
+                                        explicit: false,
                                         size,
                                         is_video,
                                     },
@@ -371,6 +463,25 @@ fn worker_loop(
 
             if db_conn.is_none() {
                 db_conn = Database::open(&paths.db_path).ok();
+            }
+
+            // Respect user-skipped items during automatic/watch/sweep uploads
+            // (explicit "Upload selected" bypasses skip and clears it on success).
+            if !item.explicit {
+                if let Some(db) = db_conn.as_ref() {
+                    if db.is_skipped(&path_str).unwrap_or(false) {
+                        session_skipped += 1;
+                        progress.skipped_count += 1;
+                        subtract_item_from_totals(&mut progress, &item);
+                        let _ = evt_tx.send(WorkerEvent::SessionCounts {
+                            uploaded: session_uploaded,
+                            failed: session_failed,
+                            skipped: session_skipped,
+                        });
+                        emit_progress(&evt_tx, &mut progress, queue.len(), batch_started);
+                        continue;
+                    }
+                }
             }
 
             // Fast dedup check FIRST (path / file_name+size) before computing expensive SHA-256!
@@ -465,6 +576,8 @@ fn worker_loop(
                     .then_some(current_settings.exclude_pattern.trim().to_string()),
             };
 
+            skip_flag.store(false, Ordering::Relaxed);
+            current_stop_flag.store(false, Ordering::Relaxed);
             progress.current_file_uploaded_bytes = 0;
             emit_progress(&evt_tx, &mut progress, queue.len() + 1, batch_started);
 
@@ -473,7 +586,7 @@ fn worker_loop(
                 &item.path,
                 file_size,
                 &opts,
-                &stop_flag,
+                &current_stop_flag,
                 |ratio, uploaded_bytes, elapsed| {
                     progress.current_file_uploaded_bytes = uploaded_bytes.min(file_size);
                     emit_progress(&evt_tx, &mut progress, queue.len() + 1, batch_started);
@@ -489,10 +602,26 @@ fn worker_loop(
                 },
             );
 
+            let was_skipped_by_user = skip_flag.swap(false, Ordering::Relaxed);
+            current_stop_flag.store(false, Ordering::Relaxed);
             progress.current_file_uploaded_bytes = 0;
             let _ = evt_tx.send(WorkerEvent::ActiveUpload(None));
 
-            if outcome.success {
+            if was_skipped_by_user {
+                session_skipped += 1;
+                progress.skipped_count += 1;
+                subtract_item_from_totals(&mut progress, &item);
+                log_db_opt(
+                    &mut db_conn,
+                    &paths,
+                    "INFO",
+                    &format!("SKIPPED by user: {file_name}"),
+                );
+                let _ = evt_tx.send(WorkerEvent::Toast {
+                    is_error: false,
+                    message: format!("Skipped {file_name}"),
+                });
+            } else if outcome.success {
                 session_uploaded += 1;
                 progress.uploaded_bytes = progress.uploaded_bytes.saturating_add(item.size.max(file_size));
                 if item.is_video {
@@ -503,6 +632,7 @@ fn worker_loop(
                 let secs = outcome.duration.as_secs_f64().max(1.0);
                 let speed = format_bytes((file_size as f64 / secs) as u64);
                 if let Some(db) = db_conn.as_ref() {
+                    let _ = db.unmark_skipped(&path_str);
                     let _ = db.save_upload(
                         &path_str,
                         &outcome.media_key,
@@ -676,6 +806,7 @@ fn enqueue_folders(
                     path,
                     album: album.clone(),
                     force,
+                    explicit: false,
                     size,
                     is_video,
                 },
@@ -744,6 +875,7 @@ fn enqueue_retries(
                     path: p,
                     album,
                     force: false,
+                    explicit: false,
                     size,
                     is_video,
                 },

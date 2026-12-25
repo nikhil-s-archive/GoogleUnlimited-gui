@@ -81,6 +81,14 @@ enum LogFilter {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GalleryStatusFilter {
+    All,
+    NotBackedUp,
+    BackedUp,
+    Skipped,
+}
+
 impl LogFilter {
     fn as_db_param(self) -> Option<&'static str> {
         match self {
@@ -114,6 +122,7 @@ struct GalleryItem {
     file_size: u64,
     date_time: String,
     uploaded: bool,
+    skipped: bool,
     media_key: String,
     content_hash: String,
 }
@@ -123,6 +132,7 @@ struct DbSnapshot {
     uploads: Option<Vec<UploadRecord>>,
     retries: Option<Vec<RetryRecord>>,
     logs: Option<Vec<LogRecord>>,
+    skipped: Option<HashSet<String>>,
 }
 
 pub struct GoogleUnlimitedApp {
@@ -173,11 +183,15 @@ pub struct GoogleUnlimitedApp {
     retries: Vec<RetryRecord>,
     logs: Vec<LogRecord>,
     log_filter: LogFilter,
+    skipped_paths: HashSet<String>,
 
-    // Search & gallery state
+    // Search, filter, multi-select & gallery state
     search_query: String,
     last_search_query: String,
     focus_search_next: bool,
+    gallery_status_filter: GalleryStatusFilter,
+    selected_paths: HashSet<String>,
+    selection_album_input: String,
     row_height: f32,
     lightbox_path: Option<String>,
     selected_idx: Option<usize>,
@@ -268,9 +282,13 @@ impl GoogleUnlimitedApp {
             retries: Vec::new(),
             logs: Vec::new(),
             log_filter: LogFilter::All,
+            skipped_paths: HashSet::new(),
             search_query: String::new(),
             last_search_query: String::new(),
             focus_search_next: false,
+            gallery_status_filter: GalleryStatusFilter::All,
+            selected_paths: HashSet::new(),
+            selection_album_input: String::new(),
             row_height: 196.0,
             lightbox_path: None,
             selected_idx: None,
@@ -445,12 +463,14 @@ impl GoogleUnlimitedApp {
                     uploads: db.all_uploads().ok(),
                     retries: db.list_pending_retries().ok(),
                     logs: db.recent_logs(200, filter.as_deref()).ok(),
+                    skipped: db.all_skipped().ok(),
                 },
                 Err(_) => DbSnapshot {
                     stats: None,
                     uploads: None,
                     retries: None,
                     logs: None,
+                    skipped: None,
                 },
             };
             let _ = tx.send(snap);
@@ -477,7 +497,71 @@ impl GoogleUnlimitedApp {
             if let Some(l) = snap.logs {
                 self.logs = l;
             }
+            if let Some(sk) = snap.skipped {
+                if sk != self.skipped_paths {
+                    self.skipped_paths = sk;
+                    self.gallery_dirty = true;
+                }
+            }
         }
+    }
+
+    fn mark_paths_skipped(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        for p in &paths {
+            self.skipped_paths.insert(p.clone());
+        }
+        self.gallery_dirty = true;
+        let db_path = self.paths.db_path.clone();
+        thread::spawn(move || {
+            if let Ok(db) = Database::open(&db_path) {
+                for p in paths {
+                    let _ = db.mark_skipped(&p);
+                }
+            }
+        });
+        self.show_toast(format!("Skipped {count} item(s) from backup"), false);
+    }
+
+    fn unmark_paths_skipped(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        for p in &paths {
+            self.skipped_paths.remove(p);
+        }
+        self.gallery_dirty = true;
+        let db_path = self.paths.db_path.clone();
+        thread::spawn(move || {
+            if let Ok(db) = Database::open(&db_path) {
+                for p in paths {
+                    let _ = db.unmark_skipped(&p);
+                }
+            }
+        });
+        self.show_toast(format!("Unskipped {count} item(s) (included in backup)"), false);
+    }
+
+    fn upload_selected_paths(&mut self, paths: Vec<String>, album: String) {
+        let local_paths: Vec<PathBuf> = paths
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if local_paths.is_empty() {
+            self.show_toast("No local files available in selection", true);
+            return;
+        }
+        self.worker.send(WorkerCommand::UploadSelected {
+            settings: self.settings.clone(),
+            paths: local_paths,
+            album,
+            force: false,
+        });
     }
 
     fn refresh_accounts(&mut self) {
@@ -835,6 +919,7 @@ impl GoogleUnlimitedApp {
                 file_size: u.file_size,
                 date_time: u.uploaded_at.clone(),
                 uploaded: true,
+                skipped: self.skipped_paths.contains(&u.path),
                 media_key: u.media_key.clone(),
                 content_hash: u.content_hash.clone(),
             });
@@ -855,6 +940,7 @@ impl GoogleUnlimitedApp {
                 file_size: l.file_size,
                 date_time: l.modified_at.clone(),
                 uploaded: false,
+                skipped: self.skipped_paths.contains(&l.path),
                 media_key: String::new(),
                 content_hash: String::new(),
             });
@@ -877,6 +963,15 @@ impl GoogleUnlimitedApp {
                     _ => true,
                 };
                 if !in_view {
+                    return false;
+                }
+                let matches_status = match self.gallery_status_filter {
+                    GalleryStatusFilter::All => true,
+                    GalleryStatusFilter::NotBackedUp => !item.uploaded && !item.skipped,
+                    GalleryStatusFilter::BackedUp => item.uploaded,
+                    GalleryStatusFilter::Skipped => item.skipped,
+                };
+                if !matches_status {
                     return false;
                 }
                 if query.is_empty() {
@@ -1442,6 +1537,28 @@ impl eframe::App for GoogleUnlimitedApp {
                                                     self.worker.request_stop_current();
                                                     self.worker.send(WorkerCommand::StopWatch);
                                                 }
+                                                if self.active_upload.is_some() {
+                                                    ui.add_space(6.0);
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Skip")
+                                                                    .size(11.5)
+                                                                    .strong()
+                                                                    .color(ACCENT_AMBER),
+                                                            )
+                                                            .fill(ACCENT_AMBER_BG)
+                                                            .corner_radius(CornerRadius::same(12))
+                                                            .min_size(Vec2::new(50.0, 22.0)),
+                                                        )
+                                                        .on_hover_text("Skip current file and move to next")
+                                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                        .clicked()
+                                                    {
+                                                        self.worker.request_skip_current();
+                                                        self.worker.send(WorkerCommand::SkipCurrent);
+                                                    }
+                                                }
                                                 ui.add_space(10.0);
                                                 ui.label(
                                                     RichText::new(format!(
@@ -1883,7 +2000,108 @@ impl GoogleUnlimitedApp {
                     });
             });
         });
-        ui.add_space(16.0);
+        ui.add_space(10.0);
+
+        // Status filter pills + quick Select Unbacked button
+        ui.horizontal_wrapped(|ui| {
+            let mut filter_changed = false;
+            for (f, lbl) in [
+                (GalleryStatusFilter::All, "All"),
+                (GalleryStatusFilter::NotBackedUp, "Not backed up"),
+                (GalleryStatusFilter::BackedUp, "Backed up"),
+                (GalleryStatusFilter::Skipped, "Skipped"),
+            ] {
+                if ui
+                    .selectable_value(
+                        &mut self.gallery_status_filter,
+                        f,
+                        RichText::new(lbl).size(12.5),
+                    )
+                    .changed()
+                {
+                    filter_changed = true;
+                }
+            }
+            if filter_changed {
+                self.gallery_dirty = true;
+                self.selected_paths.clear();
+            }
+            ui.add_space(10.0);
+            if solid_button(ui, "Select unbacked", BG_CONTROL, TEXT_PRIMARY).clicked() {
+                for item in &self.cached_gallery {
+                    if !item.uploaded && !item.skipped {
+                        self.selected_paths.insert(item.path.clone());
+                    }
+                }
+                if self.selected_paths.is_empty() {
+                    self.show_toast("All visible items are already backed up or skipped", false);
+                }
+            }
+            if !self.selected_paths.is_empty() && solid_button(ui, "Select all", BG_CONTROL, TEXT_PRIMARY).clicked() {
+                for item in &self.cached_gallery {
+                    self.selected_paths.insert(item.path.clone());
+                }
+            }
+        });
+
+        // Multi-select action bar (Upload selected | Skip selected | Unskip | Clear)
+        if !self.selected_paths.is_empty() {
+            ui.add_space(8.0);
+            let sel_bytes: u64 = self
+                .cached_gallery
+                .iter()
+                .filter(|i| self.selected_paths.contains(&i.path))
+                .map(|i| i.file_size)
+                .sum();
+            let sel_has_skipped = self
+                .cached_gallery
+                .iter()
+                .any(|i| self.selected_paths.contains(&i.path) && i.skipped);
+            let sel_count = self.selected_paths.len();
+
+            card_frame(ui, BG_NAV_ACTIVE, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{sel_count} selected  •  {}",
+                            format_bytes(sel_bytes)
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.selection_album_input)
+                            .hint_text("Album (optional)")
+                            .font(FontId::proportional(12.5))
+                            .desired_width(140.0),
+                    );
+                    if solid_button(ui, "Upload selected", ACCENT_BLUE_SOLID, Color32::WHITE)
+                        .clicked()
+                    {
+                        let paths: Vec<String> = self.selected_paths.drain().collect();
+                        let album = self.selection_album_input.trim().to_string();
+                        self.upload_selected_paths(paths, album);
+                    }
+                    if solid_button(ui, "Skip selected", ACCENT_AMBER_BG, ACCENT_AMBER).clicked() {
+                        let paths: Vec<String> = self.selected_paths.drain().collect();
+                        self.mark_paths_skipped(paths);
+                    }
+                    if sel_has_skipped
+                        && solid_button(ui, "Unskip", ACCENT_GREEN_BG, ACCENT_GREEN).clicked()
+                    {
+                        let paths: Vec<String> = self.selected_paths.drain().collect();
+                        self.unmark_paths_skipped(paths);
+                    }
+                    if solid_button(ui, "Clear", BG_CONTROL, TEXT_PRIMARY).clicked() {
+                        self.selected_paths.clear();
+                    }
+                });
+            });
+        }
+
+        ui.add_space(12.0);
 
         if total_items == 0 {
             ui.add_space(48.0);
@@ -2151,18 +2369,61 @@ impl GoogleUnlimitedApp {
             );
         }
 
-        // Persistent green tick badge on ALL uploaded items
-        if item.uploaded {
+        // Persistent green tick badge on uploaded items, amber SKIP pill on skipped items
+        let is_checked = self.selected_paths.contains(&item.path);
+        let check_center = pos2(rect.left() + 18.0, rect.top() + 18.0);
+        let check_rect = Rect::from_center_size(check_center, Vec2::splat(24.0));
+        let show_checkbox = is_checked || !self.selected_paths.is_empty() || resp.hovered();
+        let mut checkbox_clicked = false;
+        if show_checkbox {
+            let cresp = ui.interact(
+                check_rect,
+                egui::Id::new(("tile_chk", &item.path)),
+                Sense::click(),
+            );
+            if is_checked {
+                icons::draw_check_dot(ui.painter(), check_center, ACCENT_BLUE_SOLID, Color32::WHITE);
+            } else {
+                ui.painter().circle_filled(check_center, 9.5, Color32::from_rgba_unmultiplied(19, 19, 20, 185));
+                ui.painter().circle_stroke(check_center, 9.5, Stroke::new(1.5_f32, Color32::WHITE));
+            }
+            if cresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                checkbox_clicked = true;
+            }
+        } else if item.uploaded {
             icons::draw_check_dot(
                 ui.painter(),
-                pos2(rect.left() + 18.0, rect.top() + 18.0),
+                check_center,
                 ACCENT_GREEN_BG,
                 ACCENT_GREEN,
             );
         }
 
+        if item.skipped {
+            let skip_pill = Rect::from_min_size(
+                pos2(rect.left() + 8.0, rect.bottom() - 28.0),
+                Vec2::new(56.0, 20.0),
+            );
+            ui.painter()
+                .rect_filled(skip_pill, CornerRadius::same(8), ACCENT_AMBER_BG);
+            ui.painter().text(
+                skip_pill.center(),
+                Align2::CENTER_CENTER,
+                "SKIPPED",
+                FontId::proportional(9.5),
+                ACCENT_AMBER,
+            );
+        }
+
         // Subtle rounded border + crisp hover/keyboard-selection ring
-        if resp.hovered() || is_selected {
+        if is_checked {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(3.0_f32, ACCENT_BLUE_SOLID),
+                StrokeKind::Inside,
+            );
+        } else if resp.hovered() || is_selected {
             ui.painter().rect_stroke(
                 rect,
                 radius,
@@ -2170,8 +2431,8 @@ impl GoogleUnlimitedApp {
                 StrokeKind::Inside,
             );
             let pill = Rect::from_min_size(
-                pos2(rect.left() + 8.0, rect.bottom() - 28.0),
-                Vec2::new(68.0, 20.0),
+                pos2(rect.right() - 74.0, rect.bottom() - 28.0),
+                Vec2::new(66.0, 20.0),
             );
             ui.painter()
                 .rect_filled(pill, CornerRadius::same(8), BG_BADGE);
@@ -2193,13 +2454,22 @@ impl GoogleUnlimitedApp {
 
         let status_label = if item.uploaded {
             "Backed up (Original Quality)"
+        } else if item.skipped {
+            "Skipped from auto-backup"
         } else {
             "Not backed up yet"
         };
-        if resp
+        let multi_mod = ui.input(|i| i.modifiers.ctrl || i.modifiers.command || i.modifiers.shift);
+        if checkbox_clicked {
+            if is_checked {
+                self.selected_paths.remove(&item.path);
+            } else {
+                self.selected_paths.insert(item.path.clone());
+            }
+        } else if resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(format!(
-                "{}\n{}  |  {}\n{}\nEnter or click to open",
+                "{}\n{}  |  {}\n{}\nClick to open  |  Checkbox or Ctrl/Shift+Click to select",
                 item.file_name,
                 format_bytes(item.file_size),
                 status_label,
@@ -2207,8 +2477,16 @@ impl GoogleUnlimitedApp {
             ))
             .clicked()
         {
-            self.selected_idx = Some(flat_idx);
-            self.lightbox_path = Some(item.path.clone());
+            if multi_mod || !self.selected_paths.is_empty() {
+                if is_checked {
+                    self.selected_paths.remove(&item.path);
+                } else {
+                    self.selected_paths.insert(item.path.clone());
+                }
+            } else {
+                self.selected_idx = Some(flat_idx);
+                self.lightbox_path = Some(item.path.clone());
+            }
         }
     }
 
@@ -2773,7 +3051,7 @@ impl GoogleUnlimitedApp {
                             } else if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Back up selected folders")
+                                        RichText::new("Upload this file")
                                             .size(13.5)
                                             .strong()
                                             .color(Color32::WHITE),
@@ -2785,11 +3063,36 @@ impl GoogleUnlimitedApp {
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                self.worker.send(WorkerCommand::ScanNow {
-                                    settings: self.settings.clone(),
-                                    force: false,
-                                });
-                                self.show_toast("Started Original Quality backup", false);
+                                self.upload_selected_paths(vec![item.path.clone()], String::new());
+                            }
+                            if !item.uploaded {
+                                ui.add_space(8.0);
+                                let is_skipped = self.skipped_paths.contains(&item.path);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if is_skipped {
+                                                "Unskip (include in backup)"
+                                            } else {
+                                                "Skip from auto-backup"
+                                            })
+                                            .size(13.0)
+                                            .strong()
+                                            .color(if is_skipped { ACCENT_GREEN } else { ACCENT_AMBER }),
+                                        )
+                                        .fill(if is_skipped { ACCENT_GREEN_BG } else { ACCENT_AMBER_BG })
+                                        .corner_radius(CornerRadius::same(20))
+                                        .min_size(Vec2::new(ui.available_width(), 36.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    if is_skipped {
+                                        self.unmark_paths_skipped(vec![item.path.clone()]);
+                                    } else {
+                                        self.mark_paths_skipped(vec![item.path.clone()]);
+                                    }
+                                }
                             }
                             ui.add_space(8.0);
                             if ui

@@ -1,6 +1,7 @@
 use crate::config::restrict_file_permissions;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -70,6 +71,10 @@ impl Database {
                  timestamp TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                  level     TEXT NOT NULL,
                  message   TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS skipped_items (
+                 path       TEXT PRIMARY KEY,
+                 skipped_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
              );
              CREATE INDEX IF NOT EXISTS idx_logs_ts       ON logs(timestamp);
              CREATE INDEX IF NOT EXISTS idx_logs_level    ON logs(level);
@@ -305,6 +310,42 @@ impl Database {
         self.conn.execute("DELETE FROM logs", [])?;
         Ok(())
     }
+
+    pub fn is_skipped(&self, path: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM skipped_items WHERE path = ?1 LIMIT 1",
+                params![path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn mark_skipped(&self, path: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO skipped_items(path, skipped_at) VALUES (?1, datetime('now','localtime'))",
+            params![path],
+        )?;
+        self.conn
+            .execute("DELETE FROM retry_queue WHERE path = ?1", params![path])?;
+        Ok(())
+    }
+
+    pub fn unmark_skipped(&self, path: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM skipped_items WHERE path = ?1", params![path])?;
+        Ok(())
+    }
+
+    pub fn all_skipped(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM skipped_items")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -332,6 +373,13 @@ mod tests {
         let stats = db.stats().unwrap();
         assert_eq!(stats.total_uploads, 1);
         assert_eq!(stats.total_bytes, 12345);
+
+        assert!(!db.is_skipped("/a/skip.jpg").unwrap());
+        db.mark_skipped("/a/skip.jpg").unwrap();
+        assert!(db.is_skipped("/a/skip.jpg").unwrap());
+        assert!(db.all_skipped().unwrap().contains("/a/skip.jpg"));
+        db.unmark_skipped("/a/skip.jpg").unwrap();
+        assert!(!db.is_skipped("/a/skip.jpg").unwrap());
 
         let _ = std::fs::remove_file(&tmp);
     }

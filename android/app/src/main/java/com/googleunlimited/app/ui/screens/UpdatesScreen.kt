@@ -80,6 +80,8 @@ fun UpdatesScreen(
     onRefresh: () -> Unit,
     onLogFilterChange: (LogFilter) -> Unit,
     onClearLogs: () -> Unit,
+    onSkipCurrentUpload: () -> Unit = {},
+    onCancelActiveUpload: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -110,7 +112,13 @@ fun UpdatesScreen(
         }
 
         if (activeUpload != null) {
-            item { ActiveUploadBanner(info = activeUpload) }
+            item {
+                ActiveUploadBanner(
+                    info = activeUpload,
+                    onSkipClick = onSkipCurrentUpload,
+                    onCancelClick = onCancelActiveUpload
+                )
+            }
         }
 
         item {

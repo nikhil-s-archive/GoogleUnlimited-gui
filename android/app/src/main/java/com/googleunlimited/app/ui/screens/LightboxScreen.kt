@@ -23,9 +23,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -78,8 +80,10 @@ import java.io.File
 fun LightboxScreen(
     items: List<GalleryItem>,
     initialIndex: Int,
+    skippedPaths: Set<String> = emptySet(),
     onBack: () -> Unit,
     onUploadItem: (GalleryItem, String?) -> Unit,
+    onToggleSkipItem: (String) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     if (items.isEmpty()) {
@@ -92,6 +96,7 @@ fun LightboxScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val currentItem = items[pagerState.currentPage]
+    val isCurrentSkipped = currentItem.path in skippedPaths || currentItem.skipped
     val isVideo = MediaConstants.isVideo(currentItem.fileName) || currentItem.mimeType.startsWith("video/")
 
     fun shareItem(item: GalleryItem) {
@@ -253,6 +258,12 @@ fun LightboxScreen(
             } else {
                 LightboxAction(Icons.Filled.CloudUpload, "Upload") { onUploadItem(currentItem, null) }
             }
+            LightboxAction(
+                icon = if (isCurrentSkipped) Icons.Filled.Restore else Icons.Filled.Block,
+                label = if (isCurrentSkipped) "Unskip" else "Skip"
+            ) {
+                onToggleSkipItem(currentItem.path)
+            }
             LightboxAction(Icons.Filled.Info, "Info") { showInfo = true }
         }
     }
@@ -273,6 +284,8 @@ fun LightboxScreen(
                 Spacer(Modifier.height(10.dp))
                 if (currentItem.uploaded) {
                     StatusBadge("Original Quality • Backed Up", AccentGreenBg, AccentGreen)
+                } else if (isCurrentSkipped) {
+                    StatusBadge("Skipped from Auto-Backup", AccentAmberBg, AccentAmber)
                 } else {
                     StatusBadge("Not Backed Up Yet", AccentAmberBg, AccentAmber)
                 }
@@ -317,6 +330,17 @@ fun LightboxScreen(
                     ) {
                         Text("Upload this item now (Original Quality)", color = Color.White)
                     }
+                    Spacer(Modifier.height(8.dp))
+                }
+                OutlinedButton(
+                    onClick = { onToggleSkipItem(currentItem.path) },
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (isCurrentSkipped) "Unskip (include in auto-backup)" else "Skip from auto-backup",
+                        color = if (isCurrentSkipped) AccentGreen else AccentAmber
+                    )
                 }
             }
         }

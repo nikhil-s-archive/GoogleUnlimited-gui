@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -93,6 +95,7 @@ import com.googleunlimited.app.model.MediaStatusFilter
 import com.googleunlimited.app.ui.components.ActiveUploadBanner
 import com.googleunlimited.app.ui.components.BackupIndicatorDot
 import com.googleunlimited.app.ui.theme.AccentAmber
+import com.googleunlimited.app.ui.theme.AccentAmberBg
 import com.googleunlimited.app.ui.theme.AccentBlue
 import com.googleunlimited.app.ui.theme.AccentBlueSolid
 import com.googleunlimited.app.ui.theme.AccentGreen
@@ -132,7 +135,10 @@ fun PhotosScreen(
     onSelectNotBackedUp: (List<GalleryItem>) -> Unit,
     onClearSelection: () -> Unit,
     onUploadSelected: (albumOverride: String?) -> Unit,
+    onSkipSelected: () -> Unit,
+    onUnskipSelected: () -> Unit,
     onPickAndUploadClick: () -> Unit,
+    onSkipCurrentUpload: () -> Unit,
     onCancelActiveUpload: () -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -146,6 +152,12 @@ fun PhotosScreen(
     }
     val selectedTotalBytes = remember(selectedItems) {
         selectedItems.fold(0L) { acc, item -> acc + item.fileSize }
+    }
+    val selectionHasSkipped = remember(selectedItems) {
+        selectedItems.any { it.skipped }
+    }
+    val selectionAllSkipped = remember(selectedItems) {
+        selectedItems.isNotEmpty() && selectedItems.all { it.skipped }
     }
 
     var showSortMenu by remember { mutableStateOf(false) }
@@ -416,6 +428,7 @@ fun PhotosScreen(
             if (activeUpload != null) {
                 ActiveUploadBanner(
                     info = activeUpload,
+                    onSkipClick = onSkipCurrentUpload,
                     onCancelClick = onCancelActiveUpload,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                 )
@@ -445,10 +458,10 @@ fun PhotosScreen(
                         }
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            text = if (statusFilter == MediaStatusFilter.NOT_BACKED_UP) {
-                                "Everything is backed up!"
-                            } else {
-                                "No media found"
+                            text = when (statusFilter) {
+                                MediaStatusFilter.NOT_BACKED_UP -> "Everything is backed up!"
+                                MediaStatusFilter.SKIPPED -> "No skipped items"
+                                else -> "No media found"
                             },
                             color = TextPrimary,
                             fontSize = 18.sp,
@@ -598,8 +611,9 @@ fun PhotosScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     SelectionActionItem(
@@ -611,7 +625,7 @@ fun PhotosScreen(
                     )
                     SelectionActionItem(
                         icon = Icons.Filled.CreateNewFolder,
-                        label = "To album",
+                        label = "Album",
                         tint = TextPrimary,
                         highlight = false,
                         onClick = {
@@ -619,6 +633,24 @@ fun PhotosScreen(
                             showAlbumDialog = true
                         }
                     )
+                    if (!selectionAllSkipped) {
+                        SelectionActionItem(
+                            icon = Icons.Filled.Block,
+                            label = "Skip",
+                            tint = AccentAmber,
+                            highlight = false,
+                            onClick = onSkipSelected
+                        )
+                    }
+                    if (selectionHasSkipped) {
+                        SelectionActionItem(
+                            icon = Icons.Filled.Restore,
+                            label = "Unskip",
+                            tint = AccentGreen,
+                            highlight = false,
+                            onClick = onUnskipSelected
+                        )
+                    }
                     SelectionActionItem(
                         icon = Icons.Filled.Share,
                         label = "Share",
@@ -828,6 +860,24 @@ private fun MediaGridTile(
                     contentDescription = "Video",
                     tint = Color.White,
                     modifier = Modifier.size(12.dp)
+                )
+            }
+        }
+
+        if (item.skipped) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(5.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(AccentAmberBg)
+                    .padding(horizontal = 5.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "SKIPPED",
+                    color = AccentAmber,
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }

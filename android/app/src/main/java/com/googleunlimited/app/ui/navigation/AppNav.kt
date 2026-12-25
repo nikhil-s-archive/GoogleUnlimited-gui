@@ -328,7 +328,10 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                     onSelectNotBackedUp = viewModel::selectNotBackedUp,
                     onClearSelection = viewModel::clearSelection,
                     onUploadSelected = { album -> viewModel.uploadSelectedItems(detailItems, album) },
+                    onSkipSelected = viewModel::skipSelectedItems,
+                    onUnskipSelected = viewModel::unskipSelectedItems,
                     onPickAndUploadClick = launchMediaPicker,
+                    onSkipCurrentUpload = viewModel::skipCurrentUpload,
                     onCancelActiveUpload = viewModel::toggleBackup,
                     onShowMessage = { viewModel.showToast(it) },
                     modifier = Modifier.weight(1f)
@@ -342,8 +345,10 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                 LightboxScreen(
                     items = current.items,
                     initialIndex = current.initialIndex,
+                    skippedPaths = state.skippedPaths,
                     onBack = { overlay = OverlayRoute.None },
                     onUploadItem = { item, album -> viewModel.uploadSingleItem(item, album) },
+                    onToggleSkipItem = viewModel::toggleSkipItem,
                     onShowMessage = { viewModel.showToast(it) }
                 )
             }
@@ -482,7 +487,10 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                         onSelectNotBackedUp = viewModel::selectNotBackedUp,
                         onClearSelection = viewModel::clearSelection,
                         onUploadSelected = { album -> viewModel.uploadSelectedItems(state.galleryItems, album) },
+                        onSkipSelected = viewModel::skipSelectedItems,
+                        onUnskipSelected = viewModel::unskipSelectedItems,
                         onPickAndUploadClick = launchMediaPicker,
+                        onSkipCurrentUpload = viewModel::skipCurrentUpload,
                         onCancelActiveUpload = viewModel::toggleBackup,
                         onShowMessage = { viewModel.showToast(it) }
                     )
@@ -529,7 +537,9 @@ fun GooglePhotosAppRoot(viewModel: MainViewModel) {
                         onClearRetries = viewModel::clearRetryQueue,
                         onRefresh = viewModel::refreshAll,
                         onLogFilterChange = viewModel::setLogFilter,
-                        onClearLogs = viewModel::clearLogs
+                        onClearLogs = viewModel::clearLogs,
+                        onSkipCurrentUpload = viewModel::skipCurrentUpload,
+                        onCancelActiveUpload = viewModel::toggleBackup
                     )
                 }
             }

@@ -56,6 +56,15 @@ object BackupRuntimeState {
     val session: StateFlow<SessionCounts> = _session.asStateFlow()
 
     val stopRequested = AtomicBoolean(false)
+    val skipCurrentRequested = AtomicBoolean(false)
+
+    @Volatile
+    var currentStopFlag: AtomicBoolean? = null
+
+    fun skipCurrentUpload() {
+        skipCurrentRequested.set(true)
+        currentStopFlag?.set(true)
+    }
 
     fun setRunning(value: Boolean) { _running.value = value }
     fun setStatus(text: String) { _statusText.value = text }
@@ -166,6 +175,12 @@ class BackupWorker(
                 val remaining = (items.size - index - 1).coerceAtLeast(0)
                 BackupRuntimeState.setQueueCount(remaining)
 
+                if (!selectedOnly && !force && db.isSkipped(item.path)) {
+                    skipped += 1
+                    BackupRuntimeState.setSession(SessionCounts(uploaded, failed, skipped))
+                    continue
+                }
+
                 val contentHash = scanner.computeSha256(item).orEmpty()
                 if (!force && db.isUploaded(item.path, item.fileName, item.fileSize, contentHash.ifBlank { null })) {
                     skipped += 1
@@ -202,12 +217,15 @@ class BackupWorker(
                     continue
                 }
 
+                BackupRuntimeState.skipCurrentRequested.set(false)
+                val itemStopFlag = AtomicBoolean(false)
+                BackupRuntimeState.currentStopFlag = itemStopFlag
                 val outcome = try {
                     engine.uploadFileHighestQuality(
                         file = stagedFile,
                         fileSize = item.fileSize,
                         opts = opts,
-                        stopFlag = BackupRuntimeState.stopRequested
+                        stopFlag = itemStopFlag
                     ) { ratio, uploadedBytes, elapsedSecs ->
                         BackupRuntimeState.setActiveUpload(
                             ActiveUploadInfo(
@@ -222,8 +240,21 @@ class BackupWorker(
                         )
                     }
                 } finally {
+                    BackupRuntimeState.currentStopFlag = null
                     if (isTempFile) runCatching { stagedFile.delete() }
                     BackupRuntimeState.setActiveUpload(null)
+                }
+
+                val wasSkippedByUser = BackupRuntimeState.skipCurrentRequested.getAndSet(false)
+                if (isStopped || BackupRuntimeState.stopRequested.get()) {
+                    db.writeLog("INFO", "Backup stopped by user.")
+                    break
+                }
+                if (wasSkippedByUser) {
+                    skipped += 1
+                    db.writeLog("INFO", "SKIPPED by user: ${item.fileName}")
+                    BackupRuntimeState.setSession(SessionCounts(uploaded, failed, skipped))
+                    continue
                 }
 
                 if (outcome.success) {
@@ -237,6 +268,9 @@ class BackupWorker(
                         fileSize = item.fileSize,
                         contentHash = contentHash
                     )
+                    if (selectedOnly) {
+                        db.unmarkSkipped(item.path)
+                    }
                     db.writeLog(
                         "OK",
                         "SUCCESS | ${item.fileName} (${MediaConstants.formatBytes(item.fileSize)} in ${"%.1f".format(secs)}s, $speed/s, Original Quality)"
@@ -487,8 +521,13 @@ class BackupWorker(
             )
         }
 
+        fun skipCurrent() {
+            BackupRuntimeState.skipCurrentUpload()
+        }
+
         fun stopAll(context: Context) {
             BackupRuntimeState.stopRequested.set(true)
+            BackupRuntimeState.currentStopFlag?.set(true)
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME_ONE_TIME)
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME_SELECTED)
             BackupRuntimeState.setRunning(false)

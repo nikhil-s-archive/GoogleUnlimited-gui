@@ -21,6 +21,17 @@ class GPhotosDatabase(context: Context) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
+        ensureSchema(db)
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            ensureSchema(db)
+        }
+    }
+
+    private fun ensureSchema(db: SQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS uploads (
@@ -52,6 +63,14 @@ class GPhotosDatabase(context: Context) :
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS skipped_items (
+                path       TEXT PRIMARY KEY,
+                skipped_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            )
+            """.trimIndent()
+        )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(timestamp)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_uploads_file ON uploads(file_name, file_size)")
@@ -59,7 +78,7 @@ class GPhotosDatabase(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreate(db)
+        ensureSchema(db)
     }
 
     fun isUploaded(
@@ -237,6 +256,41 @@ class GPhotosDatabase(context: Context) :
         )
     }
 
+    fun isSkipped(path: String): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM skipped_items WHERE path = ? LIMIT 1",
+            arrayOf(path)
+        ).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
+    fun markSkipped(path: String) {
+        val db = writableDatabase
+        val now = MediaConstants.formatDbTimestamp(System.currentTimeMillis())
+        val cv = ContentValues().apply {
+            put("path", path)
+            put("skipped_at", now)
+        }
+        db.insertWithOnConflict("skipped_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.delete("retry_queue", "path = ?", arrayOf(path))
+    }
+
+    fun unmarkSkipped(path: String) {
+        writableDatabase.delete("skipped_items", "path = ?", arrayOf(path))
+    }
+
+    fun allSkipped(): Set<String> {
+        val out = HashSet<String>()
+        readableDatabase.rawQuery("SELECT path FROM skipped_items", null).use { c ->
+            while (c.moveToNext()) {
+                val p = c.getString(0)
+                if (!p.isNullOrEmpty()) out.add(p)
+            }
+        }
+        return out
+    }
+
     fun clearRetryQueue() {
         writableDatabase.delete("retry_queue", null, null)
     }
@@ -247,7 +301,7 @@ class GPhotosDatabase(context: Context) :
 
     companion object {
         const val DB_NAME = "gphotos.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
 
         @Volatile
         private var instance: GPhotosDatabase? = null

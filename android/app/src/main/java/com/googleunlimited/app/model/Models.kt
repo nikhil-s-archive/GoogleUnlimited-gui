@@ -108,6 +108,7 @@ enum class MediaStatusFilter(val label: String) {
     ALL("All"),
     NOT_BACKED_UP("Not backed up"),
     BACKED_UP("Backed up"),
+    SKIPPED("Skipped"),
     PHOTOS_ONLY("Photos"),
     VIDEOS_ONLY("Videos")
 }
@@ -125,6 +126,7 @@ data class GalleryItem(
     val fileSize: Long,
     val dateTime: String,
     val uploaded: Boolean,
+    val skipped: Boolean = false,
     val mediaKey: String,
     val contentHash: String,
     val folderPath: String = "",

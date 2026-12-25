@@ -47,6 +47,7 @@ data class MainUiState(
     val accounts: List<AccountInfo> = emptyList(),
     val stats: DbStats = DbStats(),
     val uploads: List<UploadRecord> = emptyList(),
+    val skippedPaths: Set<String> = emptySet(),
     val localFiles: List<LocalMediaItem> = emptyList(),
     val retries: List<RetryRecord> = emptyList(),
     val logs: List<LogRecord> = emptyList(),
@@ -166,6 +167,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val filter = _state.value.logFilter.dbParam
             val stats = runCatching { db.stats() }.getOrDefault(DbStats())
             val uploads = runCatching { db.allUploads() }.getOrDefault(emptyList())
+            val skippedPaths = runCatching { db.allSkipped() }.getOrDefault(emptySet())
             val retries = runCatching { db.listPendingRetries() }.getOrDefault(emptyList())
             val logs = runCatching { db.recentLogs(200, filter) }.getOrDefault(emptyList())
             _state.update { prev ->
@@ -175,11 +177,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     prev.activeFilter,
                     prev.searchQuery,
                     prev.statusFilter,
-                    prev.sortOrder
+                    prev.sortOrder,
+                    skippedPaths
                 )
                 prev.copy(
                     stats = stats,
                     uploads = uploads,
+                    skippedPaths = skippedPaths,
                     retries = retries,
                     logs = logs,
                     galleryItems = items,
@@ -233,7 +237,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     prev.activeFilter,
                     prev.searchQuery,
                     prev.statusFilter,
-                    prev.sortOrder
+                    prev.sortOrder,
+                    prev.skippedPaths
                 )
                 prev.copy(
                     isScanningLocal = false,
@@ -256,7 +261,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun itemsForFilter(filter: CollectionFilter, query: String = ""): List<GalleryItem> {
         val s = _state.value
-        return GalleryBuilder.buildItems(s.uploads, s.localFiles, filter, query, s.statusFilter, s.sortOrder)
+        return GalleryBuilder.buildItems(s.uploads, s.localFiles, filter, query, s.statusFilter, s.sortOrder, s.skippedPaths)
     }
 
     fun groupsForFilter(filter: CollectionFilter, query: String = ""): List<GalleryGroup> {
@@ -266,7 +271,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSearchQuery(query: String) {
         _state.update { prev ->
-            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, query, prev.statusFilter, prev.sortOrder)
+            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, query, prev.statusFilter, prev.sortOrder, prev.skippedPaths)
             prev.copy(
                 searchQuery = query,
                 galleryItems = items,
@@ -277,7 +282,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setActiveFilter(filter: CollectionFilter) {
         _state.update { prev ->
-            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, filter, prev.searchQuery, prev.statusFilter, prev.sortOrder)
+            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, filter, prev.searchQuery, prev.statusFilter, prev.sortOrder, prev.skippedPaths)
             prev.copy(
                 activeFilter = filter,
                 galleryItems = items,
@@ -288,7 +293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setStatusFilter(statusFilter: MediaStatusFilter) {
         _state.update { prev ->
-            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, statusFilter, prev.sortOrder)
+            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, statusFilter, prev.sortOrder, prev.skippedPaths)
             prev.copy(
                 statusFilter = statusFilter,
                 galleryItems = items,
@@ -299,7 +304,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSortOrder(sortOrder: MediaSortOrder) {
         _state.update { prev ->
-            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, prev.statusFilter, sortOrder)
+            val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, prev.statusFilter, sortOrder, prev.skippedPaths)
             prev.copy(
                 sortOrder = sortOrder,
                 galleryItems = items,
@@ -329,12 +334,94 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectNotBackedUp(items: List<GalleryItem>) {
-        val unbacked = items.filterNot { it.uploaded }.map { it.path }.toSet()
+        val unbacked = items.filter { !it.uploaded && !it.skipped }.map { it.path }.toSet()
         if (unbacked.isEmpty()) {
-            showToast("All items here are already backed up!")
+            showToast("All items here are already backed up or skipped!")
             return
         }
         _state.update { it.copy(selectedPaths = unbacked) }
+    }
+
+    fun skipSelectedItems() {
+        val paths = _state.value.selectedPaths.toList()
+        if (paths.isEmpty()) return
+        clearSelection()
+        viewModelScope.launch(Dispatchers.IO) {
+            for (p in paths) {
+                runCatching { db.markSkipped(p) }
+            }
+            val nextSkipped = runCatching { db.allSkipped() }.getOrDefault(_state.value.skippedPaths + paths)
+            val retries = runCatching { db.listPendingRetries() }.getOrDefault(_state.value.retries)
+            _state.update { prev ->
+                val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, prev.statusFilter, prev.sortOrder, nextSkipped)
+                prev.copy(
+                    skippedPaths = nextSkipped,
+                    retries = retries,
+                    galleryItems = items,
+                    galleryGroups = GalleryBuilder.groupByDate(items, prev.sortOrder)
+                )
+            }
+            withContext(Dispatchers.Main) {
+                showToast("Skipped ${paths.size} item(s) from auto-backup")
+            }
+        }
+    }
+
+    fun unskipSelectedItems() {
+        val paths = _state.value.selectedPaths.toList()
+        if (paths.isEmpty()) return
+        clearSelection()
+        viewModelScope.launch(Dispatchers.IO) {
+            for (p in paths) {
+                runCatching { db.unmarkSkipped(p) }
+            }
+            val nextSkipped = runCatching { db.allSkipped() }.getOrDefault(_state.value.skippedPaths - paths.toSet())
+            _state.update { prev ->
+                val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, prev.statusFilter, prev.sortOrder, nextSkipped)
+                prev.copy(
+                    skippedPaths = nextSkipped,
+                    galleryItems = items,
+                    galleryGroups = GalleryBuilder.groupByDate(items, prev.sortOrder)
+                )
+            }
+            withContext(Dispatchers.Main) {
+                showToast("Restored ${paths.size} item(s) to auto-backup")
+            }
+        }
+    }
+
+    fun toggleSkipItem(path: String) {
+        val currentlySkipped = path in _state.value.skippedPaths
+        viewModelScope.launch(Dispatchers.IO) {
+            if (currentlySkipped) {
+                runCatching { db.unmarkSkipped(path) }
+            } else {
+                runCatching { db.markSkipped(path) }
+            }
+            val nextSkipped = runCatching { db.allSkipped() }.getOrDefault(
+                if (currentlySkipped) _state.value.skippedPaths - path else _state.value.skippedPaths + path
+            )
+            val retries = runCatching { db.listPendingRetries() }.getOrDefault(_state.value.retries)
+            _state.update { prev ->
+                val items = GalleryBuilder.buildItems(prev.uploads, prev.localFiles, prev.activeFilter, prev.searchQuery, prev.statusFilter, prev.sortOrder, nextSkipped)
+                prev.copy(
+                    skippedPaths = nextSkipped,
+                    retries = retries,
+                    galleryItems = items,
+                    galleryGroups = GalleryBuilder.groupByDate(items, prev.sortOrder)
+                )
+            }
+            withContext(Dispatchers.Main) {
+                showToast(
+                    if (currentlySkipped) "Included in auto-backup" else "Skipped from auto-backup"
+                )
+            }
+        }
+    }
+
+    fun skipCurrentUpload() {
+        BackupWorker.skipCurrent()
+        showToast("Skipping current upload...")
     }
 
     fun clearSelection() {

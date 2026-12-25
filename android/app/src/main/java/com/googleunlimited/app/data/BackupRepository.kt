@@ -24,7 +24,8 @@ object GalleryBuilder {
         filter: CollectionFilter,
         query: String,
         statusFilter: MediaStatusFilter = MediaStatusFilter.ALL,
-        sortOrder: MediaSortOrder = MediaSortOrder.NEWEST
+        sortOrder: MediaSortOrder = MediaSortOrder.NEWEST,
+        skippedPaths: Set<String> = emptySet()
     ): List<GalleryItem> {
         val q = query.trim().lowercase()
         val uploadedPaths = HashSet<String>(uploads.size * 2)
@@ -48,6 +49,7 @@ object GalleryBuilder {
                 fileSize = u.fileSize,
                 dateTime = u.uploadedAt,
                 uploaded = true,
+                skipped = u.path in skippedPaths,
                 mediaKey = u.mediaKey,
                 contentHash = u.contentHash,
                 folderPath = localMatch?.folderPath.orEmpty(),
@@ -69,6 +71,7 @@ object GalleryBuilder {
                 fileSize = l.fileSize,
                 dateTime = l.modifiedAt,
                 uploaded = false,
+                skipped = l.path in skippedPaths,
                 mediaKey = "",
                 contentHash = "",
                 folderPath = l.folderPath,
@@ -91,8 +94,9 @@ object GalleryBuilder {
             if (!inView) return@filter false
             val matchesStatus = when (statusFilter) {
                 MediaStatusFilter.ALL -> true
-                MediaStatusFilter.NOT_BACKED_UP -> !item.uploaded
+                MediaStatusFilter.NOT_BACKED_UP -> !item.uploaded && !item.skipped
                 MediaStatusFilter.BACKED_UP -> item.uploaded
+                MediaStatusFilter.SKIPPED -> item.skipped
                 MediaStatusFilter.PHOTOS_ONLY -> !MediaConstants.isVideo(item.fileName) && !item.mimeType.startsWith("video/")
                 MediaStatusFilter.VIDEOS_ONLY -> MediaConstants.isVideo(item.fileName) || item.mimeType.startsWith("video/")
             }

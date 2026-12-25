@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.ManageAccounts
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -265,6 +266,7 @@ fun StatusBadge(
 @Composable
 fun ActiveUploadBanner(
     info: ActiveUploadInfo,
+    onSkipClick: (() -> Unit)? = null,
     onCancelClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -296,6 +298,20 @@ fun ActiveUploadBanner(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium
             )
+            if (onSkipClick != null) {
+                Spacer(Modifier.width(6.dp))
+                IconButton(
+                    onClick = onSkipClick,
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.SkipNext,
+                        contentDescription = "Skip current upload",
+                        tint = TextNavActive,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
             if (onCancelClick != null) {
                 Spacer(Modifier.width(4.dp))
                 IconButton(
