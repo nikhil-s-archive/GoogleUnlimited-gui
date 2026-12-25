@@ -66,7 +66,7 @@ jobs:
           sudo apt-get install -y \
             libgtk-3-dev libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev \
-            pkg-config patchelf file
+            pkg-config patchelf file zip
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -102,14 +102,15 @@ jobs:
           cp .github/packaging/linux/google-unlimited.desktop pkg-root/usr/share/applications/
           cp .github/packaging/linux/icon.svg pkg-root/usr/share/icons/hicolor/scalable/apps/google-unlimited.svg
 
-          # 1) Portable .tar.gz
+          # 1) Portable .tar.gz and .zip (self-contained with gotohp-cli + docs)
           mkdir -p tar-root/GoogleUnlimited-Linux-x86_64
           cp target/release/google-unlimited-gui tar-root/GoogleUnlimited-Linux-x86_64/
           cp gotohp-cli_amd64 tar-root/GoogleUnlimited-Linux-x86_64/
-          cp README.md tar-root/GoogleUnlimited-Linux-x86_64/
+          cp README.md DOCS.md tar-root/GoogleUnlimited-Linux-x86_64/
           cp .github/packaging/linux/google-unlimited.desktop tar-root/GoogleUnlimited-Linux-x86_64/
           cp .github/packaging/linux/icon.svg tar-root/GoogleUnlimited-Linux-x86_64/
           tar -czf dist/GoogleUnlimited-Linux-x86_64.tar.gz -C tar-root GoogleUnlimited-Linux-x86_64
+          (cd tar-root && zip -r "${GITHUB_WORKSPACE}/dist/GoogleUnlimited-Linux-x86_64.zip" GoogleUnlimited-Linux-x86_64)
 
           # 2) .deb & .rpm via nFPM
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
@@ -155,7 +156,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libgtk-3-dev libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev pkg-config
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev pkg-config zip
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -191,8 +192,9 @@ jobs:
           mkdir -p tar-root/GoogleUnlimited-Linux-aarch64
           cp target/release/google-unlimited-gui tar-root/GoogleUnlimited-Linux-aarch64/
           cp gotohp-cli_arm64 tar-root/GoogleUnlimited-Linux-aarch64/
-          cp README.md tar-root/GoogleUnlimited-Linux-aarch64/
+          cp README.md DOCS.md tar-root/GoogleUnlimited-Linux-aarch64/
           tar -czf dist/GoogleUnlimited-Linux-aarch64.tar.gz -C tar-root GoogleUnlimited-Linux-aarch64
+          (cd tar-root && zip -r "${GITHUB_WORKSPACE}/dist/GoogleUnlimited-Linux-aarch64.zip" GoogleUnlimited-Linux-aarch64)
 
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
           NFPM_BIN="$(go env GOPATH)/bin/nfpm"
@@ -249,6 +251,7 @@ jobs:
           Copy-Item target\release\google-unlimited-gui.exe pkg-win\google-unlimited-gui.exe
           Copy-Item gotohp-cli-x64.exe pkg-win\gotohp-cli-x64.exe
           Copy-Item README.md pkg-win\README.md
+          Copy-Item DOCS.md pkg-win\DOCS.md
 
           # 1) Standalone portable executable
           Copy-Item target\release\google-unlimited-gui.exe dist\google-unlimited-gui-windows-x64.exe
@@ -479,10 +482,206 @@ jobs:
           name: ios-ipa
           path: dist-ios/*
 
+  build-cli-linux-x64:
+    name: CLI Linux x86_64 (static musl .zip & .tar.gz with gotohp-cli)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools & zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools zip
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "google-unlimited-cli -> target"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Test & build static google-unlimited-cli (linux/x86_64 musl)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo test --manifest-path google-unlimited-cli/Cargo.toml
+          cargo build --manifest-path google-unlimited-cli/Cargo.toml --release --target x86_64-unknown-linux-musl
+
+      - name: Build gotohp-cli from source (linux/amd64)
+        run: |
+          git clone --depth 1 "${GOTOHP_REPO}" /tmp/gotohp
+          (cd /tmp/gotohp && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags=cli -trimpath -ldflags="-s -w" -o "${GITHUB_WORKSPACE}/gotohp-cli_amd64" .)
+          chmod 755 gotohp-cli_amd64
+
+      - name: Package self-contained CLI .zip and .tar.gz
+        run: |
+          mkdir -p dist-cli cli-root/GoogleUnlimited-CLI-Linux-x86_64
+          cp google-unlimited-cli/target/x86_64-unknown-linux-musl/release/google-unlimited-cli cli-root/GoogleUnlimited-CLI-Linux-x86_64/
+          cp gotohp-cli_amd64 cli-root/GoogleUnlimited-CLI-Linux-x86_64/
+          chmod 755 cli-root/GoogleUnlimited-CLI-Linux-x86_64/*
+          cp google-unlimited-cli/README.md cli-root/GoogleUnlimited-CLI-Linux-x86_64/CLI-README.md
+          cp README.md DOCS.md cli-root/GoogleUnlimited-CLI-Linux-x86_64/
+          tar -czf dist-cli/GoogleUnlimited-CLI-Linux-x86_64.tar.gz -C cli-root GoogleUnlimited-CLI-Linux-x86_64
+          (cd cli-root && zip -r "${GITHUB_WORKSPACE}/dist-cli/GoogleUnlimited-CLI-Linux-x86_64.zip" GoogleUnlimited-CLI-Linux-x86_64)
+          ls -lh dist-cli/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux-x86_64
+          path: dist-cli/*
+
+  build-cli-linux-arm64:
+    name: CLI Linux arm64 (.zip with gotohp-cli)
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "google-unlimited-cli -> target"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Build google-unlimited-cli (linux/arm64)
+        run: |
+          cargo build --manifest-path google-unlimited-cli/Cargo.toml --release
+
+      - name: Build gotohp-cli from source (linux/arm64)
+        run: |
+          git clone --depth 1 "${GOTOHP_REPO}" /tmp/gotohp
+          (cd /tmp/gotohp && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags=cli -trimpath -ldflags="-s -w" -o "${GITHUB_WORKSPACE}/gotohp-cli_arm64" .)
+          chmod 755 gotohp-cli_arm64
+
+      - name: Package self-contained CLI .zip
+        run: |
+          mkdir -p dist-cli cli-root/GoogleUnlimited-CLI-Linux-aarch64
+          cp google-unlimited-cli/target/release/google-unlimited-cli cli-root/GoogleUnlimited-CLI-Linux-aarch64/
+          cp gotohp-cli_arm64 cli-root/GoogleUnlimited-CLI-Linux-aarch64/
+          chmod 755 cli-root/GoogleUnlimited-CLI-Linux-aarch64/*
+          cp google-unlimited-cli/README.md cli-root/GoogleUnlimited-CLI-Linux-aarch64/CLI-README.md
+          cp README.md DOCS.md cli-root/GoogleUnlimited-CLI-Linux-aarch64/
+          (cd cli-root && zip -r "${GITHUB_WORKSPACE}/dist-cli/GoogleUnlimited-CLI-Linux-aarch64.zip" GoogleUnlimited-CLI-Linux-aarch64)
+          ls -lh dist-cli/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux-arm64
+          path: dist-cli/*
+
+  build-cli-windows:
+    name: CLI Windows x64 (.zip with gotohp-cli)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "google-unlimited-cli -> target"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Test & build google-unlimited-cli.exe (windows/x64)
+        shell: pwsh
+        run: |
+          cargo test --manifest-path google-unlimited-cli/Cargo.toml
+          cargo build --manifest-path google-unlimited-cli/Cargo.toml --release
+
+      - name: Build gotohp-cli from source (windows/amd64)
+        shell: pwsh
+        run: |
+          git clone --depth 1 $env:GOTOHP_REPO "$env:TEMP\gotohp"
+          Push-Location "$env:TEMP\gotohp"
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -tags=cli -trimpath -ldflags="-s -w" -o "$env:GITHUB_WORKSPACE\gotohp-cli-x64.exe" .
+          Pop-Location
+
+      - name: Package self-contained CLI .zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-cli, cli-win | Out-Null
+          Copy-Item google-unlimited-cli\target\release\google-unlimited-cli.exe cli-win\google-unlimited-cli.exe
+          Copy-Item gotohp-cli-x64.exe cli-win\gotohp-cli-x64.exe
+          Copy-Item google-unlimited-cli\README.md cli-win\CLI-README.md
+          Copy-Item README.md, DOCS.md cli-win\
+          Compress-Archive -Path cli-win\* -DestinationPath dist-cli\GoogleUnlimited-CLI-Windows-x64.zip -Force
+          Get-ChildItem dist-cli\ | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-windows-x64
+          path: dist-cli/*
+
+  build-cli-macos:
+    name: CLI macOS Universal (.zip with gotohp-cli)
+    needs: prepare
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "google-unlimited-cli -> target"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Build Universal google-unlimited-cli (arm64 + x86_64)
+        run: |
+          cargo build --manifest-path google-unlimited-cli/Cargo.toml --release --target aarch64-apple-darwin
+          cargo build --manifest-path google-unlimited-cli/Cargo.toml --release --target x86_64-apple-darwin
+          lipo -create \
+            google-unlimited-cli/target/aarch64-apple-darwin/release/google-unlimited-cli \
+            google-unlimited-cli/target/x86_64-apple-darwin/release/google-unlimited-cli \
+            -output google-unlimited-cli-universal
+          chmod 755 google-unlimited-cli-universal
+
+      - name: Build Universal gotohp-cli from source (arm64 + amd64)
+        run: |
+          git clone --depth 1 "${GOTOHP_REPO}" /tmp/gotohp
+          (cd /tmp/gotohp && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags=cli -trimpath -ldflags="-s -w" -o /tmp/gotohp-arm64 .)
+          (cd /tmp/gotohp && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -tags=cli -trimpath -ldflags="-s -w" -o /tmp/gotohp-amd64 .)
+          lipo -create /tmp/gotohp-arm64 /tmp/gotohp-amd64 -output gotohp-cli-macos-universal
+          chmod 755 gotohp-cli-macos-universal
+
+      - name: Package self-contained CLI .zip
+        run: |
+          mkdir -p dist-cli cli-root/GoogleUnlimited-CLI-macOS-universal
+          cp google-unlimited-cli-universal cli-root/GoogleUnlimited-CLI-macOS-universal/google-unlimited-cli
+          cp gotohp-cli-macos-universal cli-root/GoogleUnlimited-CLI-macOS-universal/
+          chmod 755 cli-root/GoogleUnlimited-CLI-macOS-universal/*
+          cp google-unlimited-cli/README.md cli-root/GoogleUnlimited-CLI-macOS-universal/CLI-README.md
+          cp README.md DOCS.md cli-root/GoogleUnlimited-CLI-macOS-universal/
+          (cd cli-root && zip -r "${GITHUB_WORKSPACE}/dist-cli/GoogleUnlimited-CLI-macOS-universal.zip" GoogleUnlimited-CLI-macOS-universal)
+          ls -lh dist-cli/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-macos-universal
+          path: dist-cli/*
+
   release:
     name: Publish GitHub Release
-    needs: [ prepare, build-linux-x64, build-linux-arm64, build-windows, build-macos, build-android, build-ios ]
-    if: ${{ always() && needs.prepare.outputs.should_release == 'true' && needs.build-linux-x64.result == 'success' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && needs.build-ios.result == 'success' }}
+    needs: [ prepare, build-linux-x64, build-linux-arm64, build-windows, build-macos, build-android, build-ios, build-cli-linux-x64, build-cli-linux-arm64, build-cli-windows, build-cli-macos ]
+    if: ${{ always() && needs.prepare.outputs.should_release == 'true' && needs.build-linux-x64.result == 'success' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && needs.build-ios.result == 'success' && needs.build-cli-linux-x64.result == 'success' && needs.build-cli-windows.result == 'success' && needs.build-cli-macos.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

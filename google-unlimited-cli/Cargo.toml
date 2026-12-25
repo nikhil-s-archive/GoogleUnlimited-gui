@@ -1,0 +1,17 @@
+[package]
+name = "google-unlimited-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal-only Rust backup tool for Google Photos (Original Quality locked, zero GUI deps)"
+
+[dependencies]
+rusqlite = { version = "0.33", features = ["bundled"] }
+walkdir = "2"
+sha2 = "0.10"
+hex = "0.4"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
