@@ -33,6 +33,9 @@ fn main() -> eframe::Result<()> {
             .with_title("Google Photos")
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([920.0, 580.0]),
+        // Prevent Wayland/Hyprland eglSwapBuffers deadlock on hidden workspaces
+        // (wl_surface.frame callbacks stop when a workspace is not visible).
+        vsync: false,
         ..Default::default()
     };
 

@@ -940,17 +940,18 @@ impl eframe::App for GoogleUnlimitedApp {
             || self.active_upload.is_some()
             || self.queue_progress.remaining_count > 0;
 
-        // Avoid burning CPU / triggering OS "Not Responding" when unfocused in background.
-        if !focused {
-            if has_bg_activity {
-                ctx.request_repaint_after(Duration::from_millis(500));
+        // Never request repaints while unfocused/hidden: on Wayland compositors like Hyprland,
+        // hidden workspaces stop receiving wl_surface.frame callbacks, so eglSwapBuffers() blocks
+        // the event loop and triggers "Not Responding". worker.rs runs independently on its own
+        // thread, and eframe automatically repaints as soon as the window regains focus/visibility.
+        if focused {
+            if loaded_thumb {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else if pending_thumbs || pending_full {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else if has_bg_activity {
+                ctx.request_repaint_after(Duration::from_millis(200));
             }
-        } else if loaded_thumb {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if pending_thumbs || pending_full {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        } else if has_bg_activity {
-            ctx.request_repaint_after(Duration::from_millis(200));
         }
 
         // Top bar (64px, #131314)
