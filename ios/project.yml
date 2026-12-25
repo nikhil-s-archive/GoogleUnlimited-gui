@@ -1,0 +1,47 @@
+name: GoogleUnlimited
+options:
+  bundleIdPrefix: com.googleunlimited
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    PRODUCT_NAME: "GoogleUnlimited"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: "NO"
+    CODE_SIGN_STYLE: "Manual"
+    CODE_SIGN_IDENTITY: ""
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+    DEVELOPMENT_TEAM: ""
+targets:
+  GoogleUnlimited:
+    type: application
+    platform: iOS
+    sources:
+      - path: GoogleUnlimited
+    resources:
+      - path: GoogleUnlimited/Assets.xcassets
+    settings:
+      base:
+        INFOPLIST_FILE: GoogleUnlimited/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.googleunlimited.app
+        SWIFT_OBJC_BRIDGING_HEADER: GoogleUnlimited/Bridge/GotohpBridge-Bridging-Header.h
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        OTHER_LDFLAGS: "$(inherited) -lsqlite3 -lresolv"
+    dependencies:
+      - sdk: Photos.framework
+      - sdk: PhotosUI.framework
+      - sdk: Security.framework
+      - sdk: WebKit.framework
+      - sdk: BackgroundTasks.framework
+      - sdk: Network.framework
+      - sdk: AVKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+    scheme:
+      testTargets: []

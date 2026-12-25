@@ -416,10 +416,75 @@ jobs:
           name: android-apk-aab
           path: dist-android/*
 
+  build-ios:
+    name: iOS (.ipa unsigned, sideload-ready)
+    needs: prepare
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build embedded gotohp C bridge (GotohpBridge.xcframework)
+        run: |
+          chmod +x scripts/build_gotohp_ios.sh
+          ./scripts/build_gotohp_ios.sh
+
+      - name: Generate Xcode project (linking GotohpBridge.xcframework)
+        run: |
+          if [[ -d Frameworks/GotohpBridge.xcframework ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("project.yml")
+          text = p.read_text()
+          text = text.replace(
+              'OTHER_LDFLAGS: "$(inherited) -lsqlite3 -lresolv"',
+              'OTHER_LDFLAGS: "$(inherited) -lsqlite3 -lresolv"\n        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) GOTOHP_BRIDGE_ENABLED"\n        HEADER_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Frameworks/GotohpBridge.xcframework/ios-arm64/Headers"'
+          )
+          text = text.replace(
+              '      - sdk: Photos.framework',
+              '      - framework: Frameworks/GotohpBridge.xcframework\n        embed: false\n      - sdk: Photos.framework'
+          )
+          p.write_text(text)
+          PY
+          fi
+          xcodegen generate
+
+      - name: Build unsigned iOS Release archive & package .ipa
+        run: |
+          mkdir -p ../dist-ios ipa-root/Payload
+          xcodebuild \
+            -project GoogleUnlimited.xcodeproj \
+            -scheme GoogleUnlimited \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          cp -R build/Build/Products/Release-iphoneos/GoogleUnlimited.app ipa-root/Payload/
+          (cd ipa-root && zip -r "../../dist-ios/GoogleUnlimited-iOS-unsigned.ipa" Payload)
+          ls -lh ../dist-ios/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist-ios/*
+
   release:
     name: Publish GitHub Release
-    needs: [ prepare, build-linux-x64, build-linux-arm64, build-windows, build-android ]
-    if: ${{ always() && needs.prepare.outputs.should_release == 'true' && needs.build-linux-x64.result == 'success' && needs.build-windows.result == 'success' && needs.build-android.result == 'success' }}
+    needs: [ prepare, build-linux-x64, build-linux-arm64, build-windows, build-android, build-ios ]
+    if: ${{ always() && needs.prepare.outputs.should_release == 'true' && needs.build-linux-x64.result == 'success' && needs.build-windows.result == 'success' && needs.build-android.result == 'success' && needs.build-ios.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
