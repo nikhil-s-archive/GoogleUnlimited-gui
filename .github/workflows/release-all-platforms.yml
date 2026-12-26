@@ -278,7 +278,7 @@ jobs:
   build-macos:
     name: macOS Universal (.dmg, .pkg, .zip with .app)
     needs: prepare
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -420,7 +420,7 @@ jobs:
   build-ios:
     name: iOS (.ipa unsigned, sideload-ready)
     needs: prepare
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: ios
@@ -631,7 +631,7 @@ jobs:
   build-cli-macos:
     name: CLI macOS Universal (.zip with gotohp-cli)
     needs: prepare
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
