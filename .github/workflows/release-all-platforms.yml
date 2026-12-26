@@ -448,7 +448,7 @@ jobs:
           text = p.read_text()
           text = text.replace(
               'OTHER_LDFLAGS: "$(inherited) -lsqlite3 -lresolv"',
-              'OTHER_LDFLAGS: "$(inherited) -lsqlite3 -lresolv"\n        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) GOTOHP_BRIDGE_ENABLED"\n        HEADER_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Frameworks/GotohpBridge.xcframework/ios-arm64/Headers"'
+              'OTHER_LDFLAGS: "$(inherited) -lsqlite3 -lresolv"\n        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) GOTOHP_BRIDGE_ENABLED"'
           )
           text = text.replace(
               '      - sdk: Photos.framework',
